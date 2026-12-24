@@ -54,6 +54,7 @@ The make targets do these tasks:
 - `make build`: `bin/headroom` for darwin/arm64.
 - `make test-host`: the tests as darwin binaries. The container compiles them, and the host runs them.
 - `make test-tart`: the same binaries in a clean macOS Tart VM, `headroom-mac`. This VM is a clone of `macos-xcode`. The target stops the VM after the run.
+- `make test-darwin-tests`: the tests of [`scripts/darwin-tests.sh`](scripts/darwin-tests.sh), the script that builds and runs these binaries. They run on the host.
 - `make lint-docs`: markdownlint and Vale on README.md, SECURITY.md and CONTRIBUTING.md. Each tool runs in its official container image. [`.markdownlint-cli2.yaml`](.markdownlint-cli2.yaml) and [`.vale.ini`](.vale.ini) hold their rules.
 - `make hooks`: copies [`scripts/hooks/pre-commit`](scripts/hooks/pre-commit) into the git hooks of the clone, as `pre-commit` and `commit-msg`, with its list of public names.
 

@@ -1666,7 +1666,12 @@ func (b *Book) ContainerEventAt(at time.Time, action, id, name string, labels ma
 	case "destroy":
 		// Removed before it started (docker create, cp, rm): the lease its
 		// label names waits for nothing. One that bound it is left to its
-		// die (#376).
+		// die (#376). One the events say ran may have bound none, its lease
+		// lapsed: a reading begun before its die may still list it, and the
+		// lease vouches for it.
+		if sn := b.seen[r.key]; sn.died || !sn.started.IsZero() {
+			return
+		}
 		for _, list := range []*[]*entry{&b.open, &b.lapsed} {
 			*list = slices.DeleteFunc(*list, func(e *entry) bool {
 				if !e.labelled || e.ID != r.lease || len(e.bound) > 0 {

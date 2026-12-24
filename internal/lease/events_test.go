@@ -1204,3 +1204,62 @@ func TestARemovalMakesRoomForAnotherWorktreesCreate(t *testing.T) {
 		t.Fatalf("second create after the removal: %+v", d)
 	}
 }
+
+// A container that ran while its lease was lapsed bound nothing, and is
+// removed while a reading that lists it is in flight: the removal leaves
+// the lease, which vouches for it (#376).
+func TestARemovalKeepsTheLapsedLeaseOfOneThatRan(t *testing.T) {
+	run := createOf("w1", 2*gib)
+	run.Op, run.Command = "run", "docker run --rm x"
+	for _, tc := range []struct {
+		name   string
+		r      policy.Request
+		events []string // after its start
+	}{
+		{"docker create", createOf("w1", 2*gib), []string{"die", "destroy"}},
+		{"docker run --rm", run, []string{"die", "destroy"}},
+		{"a stop after the die", createOf("w1", 2*gib), []string{"die", "stop", "destroy"}},
+		{"removed before the die is told", createOf("w1", 2*gib), []string{"destroy"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, c, log := book(t)
+			b.Observe(read(snap(), t0))
+			d := b.Check(tc.r, snap(), cfg)
+			lab := map[string]string{protocol.LeaseLabel: d.LeaseID}
+			c.t = t0.Add(150 * time.Second)
+			b.Observe(read(snap(), c.t.Add(-time.Second)))
+			if l := b.List(); len(l) != 0 {
+				t.Fatalf("leases = %+v, want the call's lapsed", l)
+			}
+			c.t = c.t.Add(3 * time.Second)
+			b.ContainerEvent("start", "Q", "q", lab)
+			began := c.t.Add(500 * time.Millisecond)
+			c.t = c.t.Add(time.Second)
+			for _, a := range tc.events {
+				b.ContainerEvent(a, "Q", "q", lab)
+			}
+			c.t = c.t.Add(time.Second)
+			b.Observe(read(withLabel(snap(), "Q", "x", d.LeaseID, "w1"), began))
+			if u := ungatedKeys(b); len(u) != 0 || strings.Contains(log.String(), "ungated") {
+				t.Fatalf("ungated %v, log: %s", u, log)
+			}
+		})
+	}
+}
+
+// A run whose start event was lost dies and is removed before a reading
+// that lists it settles: the removal leaves its open lease for that
+// reading to bind (#376).
+func TestARemovalKeepsTheOpenLeaseOfOneWhoseStartWasLost(t *testing.T) {
+	b, c, log := book(t)
+	b.Observe(read(snap(), t0))
+	d := b.Check(req("w1", 2*gib), snap(), cfg)
+	lab := map[string]string{protocol.LeaseLabel: d.LeaseID}
+	c.t = t0.Add(5 * time.Second)
+	b.ContainerEvent("die", "Q", "q", lab)
+	b.ContainerEvent("destroy", "Q", "q", lab)
+	b.Observe(read(withLabel(snap(), "Q", "x", d.LeaseID, "w1"), t0.Add(4*time.Second)))
+	if u := ungatedKeys(b); len(u) != 0 || strings.Contains(log.String(), "ungated") {
+		t.Fatalf("ungated %v, log: %s", u, log)
+	}
+}

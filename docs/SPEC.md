@@ -205,8 +205,8 @@ Measure a two-week baseline with observe mode only, then two weeks with the gate
 
 **Non-blocking (resolve during build)**
 
-- [ ] Default minimum headroom and per-worktree cap: set from the two-week baseline. *(data)*
-- [ ] Host baseline to reserve for macOS, Orca and the agents' own processes. *(data)*
+- [x] Default minimum headroom and per-worktree cap: set from the two-week baseline. *(data)* → **Both stay 0 (off).** No minimum headroom separates warn from normal pressure: the one learned on the dev Mac would deny 96.6% of starts at normal pressure. The cap the run suggests, 7 GB, would deny a single 16 GB Tart VM. See [the baseline run](baseline.md#headroom-rule-replayed) (#338).
+- [x] Host baseline to reserve for macOS, Orca and the agents' own processes. *(data)* → **0.** The 36 GB learned on the dev Mac would deny a 1 GB start in 11.5% of the working time at normal pressure and in 4.3% at warn. `headroom suggest` rejects such a value on any Mac. See [the baseline run](baseline.md#headroom-rule-replayed) (#338).
 - [x] Does LM Studio's API expose loaded model memory, or only the model file size? *(engineering)* → **Only the file size.** The real cost is the footprint of LM Studio's per-model worker process (≈ size + context + runtime; 15.1 GB for a 14.4 GiB MLX model). See #16.
 - [ ] Tart VM naming convention: enforce `<worktree>-<suffix>` via the shim, or attribute by process cwd only? *(engineering)*
 - [x] Language and packaging: Python for speed of build, or Go for a single static binary the shims call quickly? *(engineering)* → **Go**, see [ADR 0001](adr/0001-language.md)

@@ -45,7 +45,8 @@ func runSuggest(e Env) int {
 	}
 	to := time.Now()
 	from := to.Add(-since)
-	agg := suggest.New(suggest.Options{Interval: cfg.Daemon.Interval.Duration, Loc: time.Local, Current: cfg.BudgetParams()})
+	agg := suggest.New(suggest.Options{Interval: cfg.Daemon.Interval.Duration, Loc: time.Local, Current: cfg.BudgetParams(),
+		StartBytes: cfg.PolicyConfig().DefaultContainerBytes})
 	st, err := samples.Read(cfg.SamplesDir(), from, to, func(s samples.Sample) error {
 		agg.Add(s)
 		return nil

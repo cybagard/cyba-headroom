@@ -232,8 +232,10 @@ func Defaults(dir string) Config {
 			DaemonTimeout: Duration{500 * time.Millisecond},
 			WaitTimeout:   Duration{10 * time.Minute},
 			// Checked against the baseline run (docs/baseline.md).
-			// MinHeadroomGB waits on #311; PerWorktreeCapGB stays unset because
-			// a 7 GB cap would deny one 16 GB Tart VM (docs/baseline.md).
+			// MinHeadroomGB stays unset: no floor separates warn from normal
+			// pressure (docs/baseline.md, "Headroom rule replayed").
+			// PerWorktreeCapGB stays unset because a 7 GB cap would deny one
+			// 16 GB Tart VM (docs/baseline.md).
 			PressureGuard:       "critical",
 			PressureGuardRising: true,
 			DefaultContainerGB:  1,
@@ -242,7 +244,9 @@ func Defaults(dir string) Config {
 		},
 		// Overheads measured in spike #9, #16, docs/spikes/ollama.md and
 		// docs/spikes/podman.md, checked against the baseline run
-		// (docs/baseline.md). HostBaselineGB stays unset until #311.
+		// (docs/baseline.md). HostBaselineGB stays unset: the learned value
+		// denies more starts at normal pressure than at warn
+		// (docs/baseline.md, "Headroom rule replayed").
 		Budget: Budget{
 			DockerOverheadGB: 1.6, // suggest's 21.1 is the VM's high-water mark (#310)
 			PodmanOverheadGB: 1.0,

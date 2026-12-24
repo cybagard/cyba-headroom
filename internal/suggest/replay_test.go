@@ -216,3 +216,138 @@ func TestReplayedOnsetHasHeadroomOnceVMCompressionIsCredited(t *testing.T) {
 	}
 	t.Logf("headroom %.1f GB uncredited, %.1f GB credited", float64(before)/1e9, float64(h)/1e9)
 }
+
+// vmRunning is threeDays with unaccounted GiB in use outside every component
+// and a Docker VM limited to 31 GiB in a quarter of the samples. In two of
+// them a day pressure is warn, and most of the VM is compressed: headroom is
+// higher at warn than at normal pressure with the VM running (#338). Of the
+// 1,438 samples a day at normal pressure, 358 have the VM.
+func vmRunning(unaccounted uint64) []samples.Sample {
+	return threeDays(func(s *samples.Sample, i int) {
+		s.Budget.UnaccountedBytes = i64(int64(unaccounted * gib))
+		if i%4 != 0 {
+			return
+		}
+		s.Engines = desktopVM(31*gib, 8*gib)
+		if i == 100 || i == 200 {
+			s.Host.Pressure = "warn"
+			s.Host.CompressorBytes, s.Host.CompressedBytes = u64(5*gib), u64(20*gib)
+			s.Engines = desktopVM(31*gib, 24*gib)
+			s.Engines[0].VMSwappedBytes = u64(20 * gib)
+		}
+	})
+}
+
+// Headroom at warn is above headroom at normal: no value separates them, so
+// neither is usable (#338).
+func TestValuesThatDenyAtNormalPressureAreNotUsable(t *testing.T) {
+	r := aggregate(vmRunning(36))
+	// 64 − 36 − 31 < 0 with the VM at normal pressure: 358 of 1,438 denied.
+	if v := value(t, r, "host_baseline_gb"); v.OK ||
+		v.Why != "not usable: 36 GB would deny a 1 GB start in 24.9% of the working time at normal pressure" {
+		t.Errorf("baseline = %+v", v)
+	}
+	// Replayed without the vetoed baseline, headroom at the onsets is
+	// 64 − (31 − 15 saved by compression) = 48, + 1 GiB margin.
+	if v := value(t, r, "min_headroom_gb"); v.OK ||
+		v.Why != "not usable: 49 GB would deny a 1 GB start in 24.9% of the working time at normal pressure" {
+		t.Errorf("min headroom = %+v", v)
+	}
+}
+
+// The baseline passes, and the floor learned with it does not (#338).
+func TestABaselineThatPassesIsKeptWhenItsFloorFails(t *testing.T) {
+	r := aggregate(vmRunning(5))
+	if v := value(t, r, "host_baseline_gb"); !v.OK || v.GB != 5 ||
+		!strings.HasSuffix(v.Rule, "; would deny a 1 GB start in 0.0% of the working time at normal pressure and 0.0% at warn") {
+		t.Errorf("baseline = %+v", v)
+	}
+	// Headroom at the onsets is 64 − 5 − 16 = 43, + 1; with the VM at normal
+	// pressure it is 64 − 5 − 31 = 28.
+	if v := value(t, r, "min_headroom_gb"); v.OK ||
+		v.Why != "not usable: 44 GB would deny a 1 GB start in 24.9% of the working time at normal pressure" {
+		t.Errorf("min headroom = %+v", v)
+	}
+}
+
+// modelLoads is threeDays with an LM Studio model of 45 GiB loaded in the
+// samples at warn, ten a day from one onset, and in the first calm samples
+// of each day's 1,430 at normal pressure.
+func modelLoads(calm int) []samples.Sample {
+	return threeDays(func(s *samples.Sample, i int) {
+		warn := i >= 1000 && i < 1010
+		if warn {
+			s.Host.Pressure = "warn"
+		}
+		if warn || i < calm {
+			s.LMStudio = &samples.LMStudio{FootprintBytes: u64(45 * gib), Models: []samples.Model{{Key: "big-model", SizeBytes: 45 * gib}}}
+		}
+	})
+}
+
+// When a component drives the onsets, headroom at warn is below headroom at
+// normal pressure: the floor is kept, with what it costs and gains (#338).
+func TestAFloorFromAComponentsOnsetsIsKept(t *testing.T) {
+	// Headroom with the model is 64 − 5 − 45 = 14, + 1. 14 of 1,430 is 0.98%.
+	v := value(t, aggregate(modelLoads(14)), "min_headroom_gb")
+	if !v.OK || v.GB != 15 ||
+		!strings.HasSuffix(v.Rule, "; would deny a 1 GB start in 1.0% of the working time at normal pressure and 100.0% at warn") {
+		t.Errorf("min headroom = %+v", v)
+	}
+	// 15 of 1,430 is 1.05%, over the limit of 1%.
+	if v := value(t, aggregate(modelLoads(15)), "min_headroom_gb"); v.OK || !strings.Contains(v.Why, "not usable: 15 GB") {
+		t.Errorf("min headroom = %+v", v)
+	}
+}
+
+// Without a sample at warn, the rule gives the share at normal pressure only.
+func TestTheRuleOfAMacNeverAtWarn(t *testing.T) {
+	v := value(t, aggregate(threeDays(func(*samples.Sample, int) {})), "host_baseline_gb")
+	if !v.OK || !strings.HasSuffix(v.Rule, "; would deny a 1 GB start in 0.0% of the working time at normal pressure") {
+		t.Fatalf("baseline = %+v", v)
+	}
+}
+
+// The veto replays with the suggested overhead and idle sizes, not the
+// current ones. Each case learns 30 GiB while a server or VM holds nothing,
+// and in another quarter of the samples it holds 30 GiB of payload: with the
+// learned size 64 − 5 − 60 < 0, without it 29 GiB is left.
+func TestTheVetoReplaysTheSuggestedSizes(t *testing.T) {
+	for key, c := range map[string]struct{ idle, loaded func(*samples.Sample) }{
+		"docker_overhead_gb": {
+			func(s *samples.Sample) { s.Engines = desktopVM(0, 30*gib) },
+			func(s *samples.Sample) {
+				s.Engines = desktopVM(0, 30*gib, samples.Container{Name: "db", MemoryBytes: 30 * gib})
+			},
+		},
+		"lmstudio_idle_gb": {
+			func(s *samples.Sample) { s.LMStudio = &samples.LMStudio{FootprintBytes: u64(30 * gib)} },
+			func(s *samples.Sample) {
+				s.LMStudio = &samples.LMStudio{FootprintBytes: u64(30 * gib), Models: []samples.Model{{Key: "m", SizeBytes: 30 * gib}}}
+			},
+		},
+		"ollama_idle_gb": {
+			func(s *samples.Sample) { s.Ollama = &samples.Ollama{FootprintBytes: u64(30 * gib)} },
+			func(s *samples.Sample) {
+				s.Ollama = &samples.Ollama{FootprintBytes: u64(30 * gib), Models: []samples.OllamaModel{{Name: "m", SizeBytes: 30 * gib}}}
+			},
+		},
+	} {
+		t.Run(key, func(t *testing.T) {
+			r := aggregate(threeDays(func(s *samples.Sample, i int) {
+				switch i % 4 {
+				case 0:
+					c.idle(s)
+				case 1:
+					c.loaded(s)
+				}
+			}))
+			if v := value(t, r, key); !v.OK || v.GB != 30 {
+				t.Fatalf("%s = %+v", key, v)
+			}
+			if v := value(t, r, "host_baseline_gb"); v.OK || !strings.Contains(v.Why, "in 25.0% of the working time") {
+				t.Fatalf("baseline = %+v", v)
+			}
+		})
+	}
+}

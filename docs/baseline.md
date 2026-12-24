@@ -183,6 +183,37 @@ An episode looks the same each time: free memory sits near 90%, the two Tart VMs
 - **Critical was never observed.** Not even at 5% free on 10-29.
 - **Warn's median free % (47%) is an artefact of compressed VMs.** It records where the compressor filled with two 16 GB Tart VMs' idle pages, not a level at which this Mac runs out of memory. Use it as the warn threshold of this Mac with VMs running, not as a floor for the budget.
 
+## Headroom rule replayed
+
+Issue: #338 · samples 2026-11-24 to 2026-12-24, recorded with #311's credit for compressed VMs · read 2026-12-24
+
+`host_baseline_gb` and `min_headroom_gb` stay 0. `headroom suggest --since 30d` learned 36 and 20 from these samples. The table replays the headroom rule with them: the share of working minutes (at least one agent working) in which it would deny a start, at normal pressure and at warn. It takes one reading per minute: 32,798 minutes, of them 31,908 at normal pressure, 890 at warn and none at critical.
+
+| `host_baseline_gb`, `min_headroom_gb` | 1 GB start | 8 GB start | 16 GB start |
+|---|---|---|---|
+| 36, 20 (learned) | 96.6% / 100% | 100% / 100% | 100% / 100% |
+| 36, 0 | 11.5% / 4.3% | 55.0% / 9.6% | 94.3% / 97.9% |
+| 23, 0 | 0.2% / 3.9% | 1.5% / 4.3% | 15.7% / 4.3% |
+| 0, 20 | 0.2% / 3.7% | 1.2% / 3.9% | 11.5% / 4.3% |
+| 0, 0 (the default) | 0.0% / 1.9% | 0.0% / 2.2% | 0.1% / 3.0% |
+
+A replay of every working sample with fresh inputs (383,454 at normal pressure, 10,549 at warn) agrees at normal pressure and reads up to 1 point lower at warn:
+
+| `host_baseline_gb`, `min_headroom_gb` | 1 GB start | 8 GB start |
+|---|---|---|
+| 36, 20 | 96.6% / 100% | 100% / 100% |
+| 36, 0 | 11.5% / 3.4% | 55.1% / 8.6% |
+| 0, 0 | 0.0% / 1.0% | 0.1% / 1.4% |
+
+On 11-24 pressure flickered between normal and warn, so one reading per minute counts that day's warn as 38 minutes, where its 359 samples cover about 30.
+
+- **Headroom is higher at warn than at normal pressure:** a median of 49.9 GB against 42.9 GB. A Mac under pressure compresses the Docker VM, and the budget credits what that saves. So no fixed value separates the two: denying half the warn minutes needs a threshold near 50 GB, which denies most normal minutes.
+- **12-10, 21:09–21:15:** the processes of one worktree, outside any container or VM, grew from 0.5 to 168 GB of footprint in four minutes, ended, and grew again to 82 GB. Swap went from 3 to 63 GB, and warn lasted 4.4 minutes. Headroom rose from 46.7 to 56 GB, and no start was asked for.
+- **12-16, 00:06–21:33:** memory outside every component and worktree stood at 43–58 GB until about 42 GB of it went within one minute. Three Tart starts of 5–7 GB each turned normal into warn within a minute. Headroom stayed at 41–52 GB.
+- **11-24:** LM Studio's footprint swung between 20 and 53 GB, and headroom fell to −0.5 GB. This is the one kind of onset the budget sees.
+
+`headroom suggest` therefore replays each value it learns for these two keys over every working sample. One that would deny a start of `default_container_gb` in more than 1% of those at normal pressure is reported as not usable, and `--write` leaves it out.
+
 ## Pressure guard
 
 `pressure_guard = "critical"` stays: critical never happened, so it would never have denied, and it remains the backstop for a Mac that does run out.

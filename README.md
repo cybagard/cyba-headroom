@@ -137,7 +137,7 @@ To check a shell, run `headroom doctor` in it. Each line marks a check as passed
 
 The config directory is `$HEADROOM_CONFIG_DIR`, else `$XDG_CONFIG_HOME/headroom`, else `~/.config/headroom`. The config file is `config.toml` in it, and the shim directory is `shims` in it unless `shim_dir` sets another. `headroom config` prints the path of the config file and its settings over the defaults. The daemon reads the config file only when it starts: to apply a change, run `brew services restart headroom`, or with the release tarball, `headroom install` again. `headroom suggest` suggests values from the recorded samples.
 
-`min_headroom_gb`, `per_worktree_cap_gb` and `host_baseline_gb` keep the default 0 after the baseline run ([docs/baseline.md](docs/baseline.md)): the margin and the baseline wait on [#311](https://github.com/cybagard/cyba-headroom/issues/311), and the cap the run suggests, 7 GB, would deny a single 16 GB Tart VM. A value of 0 means no margin, no cap and no baseline. The example below uses example values, not defaults:
+`min_headroom_gb`, `per_worktree_cap_gb` and `host_baseline_gb` keep the default 0 after the baseline run ([docs/baseline.md](docs/baseline.md)): on the Mac measured, the margin and the baseline that `headroom suggest` learned would deny most starts at normal memory pressure, and the cap the run suggests, 7 GB, would deny a single 16 GB Tart VM. A value of 0 means no margin, no cap and no baseline. The example below uses example values, not defaults:
 
 ```toml
 [policy]

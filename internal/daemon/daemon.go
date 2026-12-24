@@ -51,6 +51,7 @@ type Daemon struct {
 	check   CheckFunc
 	release func(id string) bool
 	drop    func(ticket string) bool
+	decided func(Decided)
 
 	tickMu sync.Mutex
 	seq    uint64
@@ -100,6 +101,26 @@ func (d *Daemon) SetRelease(f func(id string) bool) { d.release = f }
 // SetDropTicket sets f to end a waiting call's ticket, reporting whether
 // it was queued: one whose check reply was lost (#271). Call it before Serve.
 func (d *Daemon) SetDropTicket(f func(ticket string) bool) { d.drop = f }
+
+// Decided is one answered check, for the audit log (#35). Its receiver must
+// not modify the request or the decision.
+type Decided struct {
+	At       time.Time
+	Request  *protocol.CheckRequest
+	Decision *protocol.Decision
+	// Pressure is the host's in the snapshot the check was decided with; ""
+	// when it held none.
+	Pressure string
+	// Lost is set when the reply could not be written, so the shim ran the
+	// call ungated (#271), and Released when that ended the decision's lease.
+	Lost, Released bool
+}
+
+// OnDecision sets f to receive each answered check, once, after its reply
+// was written or lost (#35). f runs on the connection's goroutine: it cannot
+// delay the reply, but must not block, as Serve waits for it. Call it before
+// Serve.
+func (d *Daemon) OnDecision(f func(Decided)) { d.decided = f }
 
 // Snapshot returns the latest published snapshot. Callers must not modify it.
 func (d *Daemon) Snapshot() *protocol.Snapshot { return d.snap.Load() }

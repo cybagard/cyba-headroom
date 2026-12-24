@@ -142,6 +142,7 @@ func TestLoadErrors(t *testing.T) {
 		{"absurd podman overhead", "[budget]\npodman_overhead_gb = 5000\n", "budget.podman_overhead_gb must be <= 1024"},
 		{"NaN podman overhead", "[budget]\npodman_overhead_gb = nan\n", "budget.podman_overhead_gb must be a number"},
 		{"retention under a day", "[samples]\nretention = \"12h\"\n", "samples.retention must be at least 24h"},
+		{"audit retention under a day", "[audit]\nretention = \"12h\"\n", "audit.retention must be at least 24h"},
 		{"NaN baseline", "[budget]\nhost_baseline_gb = nan\n", "budget.host_baseline_gb must be a number"},
 		{"NaN headroom", "[policy]\nmin_headroom_gb = nan\n", "policy.min_headroom_gb must be >= 0"},
 		{"absurd headroom", "[policy]\nmin_headroom_gb = 1e10\n", "policy.min_headroom_gb must be >= 0 and <= 1024"},
@@ -232,6 +233,23 @@ func TestSamplesSettings(t *testing.T) {
 	write(t, dir, "[samples]\nenabled = false\nretention = \"0s\"\n")
 	if _, err := LoadDir(dir); err != nil {
 		t.Fatalf("disabled samples with short retention: %v", err)
+	}
+}
+
+func TestAuditSettings(t *testing.T) {
+	d := Defaults("/x")
+	if !d.Audit.Enabled || d.Audit.Retention.Duration != 90*24*time.Hour || d.AuditDir() != "/x/audit" {
+		t.Fatalf("defaults = %+v dir %q, want enabled, 2160h, /x/audit", d.Audit, d.AuditDir())
+	}
+	dir := shortTempDir(t)
+	// Retention does not matter while recording is off.
+	write(t, dir, "[audit]\nenabled = false\nretention = \"0s\"\n")
+	cfg, err := LoadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Audit.Enabled || cfg.Audit.Retention.Duration != 0 {
+		t.Fatalf("loaded %+v", cfg.Audit)
 	}
 }
 

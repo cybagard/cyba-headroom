@@ -1041,6 +1041,13 @@ func TestUninstallKeepsAConfigDirWithAConfig(t *testing.T) {
 	if err := os.WriteFile(lock, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	record := filepath.Join(f.cfg, "audit", "2026-10-07.jsonl.gz") // (#35)
+	if err := os.MkdirAll(filepath.Dir(record), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(record, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if code := f.in.install(context.Background()); code != 0 {
 		t.Fatalf("install: exit %d: %s", code, f.errb.String())
 	}
@@ -1056,6 +1063,9 @@ func TestUninstallKeepsAConfigDirWithAConfig(t *testing.T) {
 	}
 	if !keptConfig(f.out.String(), f.cfg) {
 		t.Errorf("config not listed as kept:\n%s", f.out.String())
+	}
+	if _, err := os.Stat(record); err != nil || !strings.Contains(f.out.String(), "  audit    "+filepath.Dir(record)+"\n") {
+		t.Errorf("audit log removed (%v) or not listed as kept:\n%s", err, f.out.String())
 	}
 }
 

@@ -15,3 +15,40 @@ Measure a two-week baseline with observe mode only, then two weeks with the gate
 | Gate false denies | Lagging | Under 1 per day | Denies where actual peak later fit in headroom |
 | Parallel agents sustained without thrash | Lagging | Up from baseline, ideally 4+ | Max concurrent working agents with pressure not red |
 
+
+## Reading the audit log
+
+The daemon writes one JSON line per check it answers to `~/.config/headroom/audit/YYYY-MM-DD.jsonl`, gzipped after the day (#35; the fields are `Record` in `internal/audit`).
+
+- **A waiting call** (`BUDGET_WAIT=1`) is one record per poll, sharing a `ticket`. The first is when it queued; an `allow` with that ticket is its success. With no later record it gave up or timed out: the log cannot tell which.
+- **A manual call** has no `worktree`.
+- **A lost reply** (`"reply":"lost"`) ran ungated: count it as neither an allow nor a deny. `released` says whether its lease was ended.
+- **Not recorded:** calls that never reach the daemon (daemon unreachable, remote engine, config error, an option the shim does not know). Evidence for these is the `ungated` list in the samples and the daemon's start and stop lines in `daemon.log`.
+
+One line per call, its polls folded together:
+
+```sh
+gzcat -f ~/.config/headroom/audit/*.jsonl* | jq -nRc '
+  [inputs | fromjson? | select(.v == 1)] | to_entries
+  | group_by(.value.ticket // "call \(.key)") | sort_by(.[0].key) | .[] | map(.value)
+  | {first: .[0].t, last: .[-1].t, records: length, worktree: .[0].worktree, command: .[0].command,
+     outcome: (.[-1] | if .reply == "lost" then "ungated" elif .decision == "wait" then "gave up" else .decision end),
+     reasons: ([.[].reasons[]?.code] | unique)}'
+```
+
+`fromjson?` skips a line a crash cut short. A crash while a day is gzipped can leave that day's records twice; `audit.Read` drops the repeats, this recipe does not.
+
+### Metrics from the audit log
+
+**Recovery after a deny.** A deny event is a delivered `deny` for a worktree, or a ticket that ended without an allow. It is classed by the 10 minutes after it, in the same worktree:
+
+- *waited*: an allow with that ticket, or the next check of that command has `wait` and is allowed;
+- *retried*: a later allow of the same kind;
+- *failed*: three or more further denies of the same command with no allow, or an ungated container or VM in that worktree (from the samples);
+- *quiet*: none of these.
+
+The daemon cannot see reuse (`docker exec` never asks), so *quiet* is reported separately.
+
+**False denies.** Denies with reason `headroom` where pressure was normal at the deny and stayed normal for 10 minutes, with swap growing no more than 0.5 GB (joined to the samples by time).
+
+**Tart "too many VMs".** Allows with `macos` whose `lease` appears in `daemon.log` as "its tart run exited before its VM appeared" while the samples show two macOS VMs. Also count the denies and waits with reason `vm_slots`.

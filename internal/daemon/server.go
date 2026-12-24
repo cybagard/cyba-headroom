@@ -207,14 +207,17 @@ func (d *Daemon) Serve(ctx context.Context, ln net.Listener) error {
 func (d *Daemon) handle(c net.Conn) {
 	defer func() { _ = c.Close() }()
 	_ = c.SetDeadline(time.Now().Add(connTimeout))
-	var check *protocol.CheckRequest
-	rep := d.answer(c, &check)
+	var dd Decided
+	rep := d.answer(c, &dd)
 	rep.V = protocol.Version
 	if err := json.NewEncoder(c).Encode(rep); err != nil {
 		d.log.Debug("reply failed", "err", err)
 		if rep.Decision != nil {
-			d.undo(check, rep.Decision, err)
+			dd.Lost, dd.Released = true, d.undo(dd.Request, rep.Decision, err)
 		}
+	}
+	if dd.Decision != nil && d.decided != nil {
+		d.decided(dd)
 	}
 }
 
@@ -224,24 +227,26 @@ func (d *Daemon) handle(c net.Conn) {
 // the label: it is released, as an exec failure's is. Any other binds by
 // name what the call starts, so it stays (plan amendment 1). The ticket
 // is dropped, so the calls behind it move up now. A reply written just
-// before the client gave up still succeeds: that lease is held.
-func (d *Daemon) undo(check *protocol.CheckRequest, dec *protocol.Decision, err error) {
+// before the client gave up still succeeds: that lease is held. It reports
+// whether it released the lease.
+func (d *Daemon) undo(check *protocol.CheckRequest, dec *protocol.Decision, err error) (released bool) {
 	if dec.LeaseID == "" && dec.Ticket == "" {
-		return
+		return false
 	}
 	release := dec.LeaseID != "" && check.Labelled && d.release != nil
 	d.log.Info("reply lost", "lease", dec.LeaseID, "released", release, "ticket", dec.Ticket, "err", err)
 	if release {
-		d.release(dec.LeaseID)
+		released = d.release(dec.LeaseID)
 	}
 	if dec.Ticket != "" && d.drop != nil {
 		d.drop(dec.Ticket)
 	}
+	return released
 }
 
-// answer replies to the request read from c; for a check, it sets *check
-// to the request.
-func (d *Daemon) answer(c net.Conn, check **protocol.CheckRequest) protocol.Reply {
+// answer replies to the request read from c; for a check, it fills dd in
+// with what was asked and decided.
+func (d *Daemon) answer(c net.Conn, dd *Decided) protocol.Reply {
 	sc := bufio.NewScanner(c)
 	sc.Buffer(make([]byte, 0, 4096), protocol.MaxLine)
 	if !sc.Scan() {
@@ -263,8 +268,12 @@ func (d *Daemon) answer(c net.Conn, check **protocol.CheckRequest) protocol.Repl
 		if d.check == nil || req.Check == nil {
 			return protocol.Reply{Error: "check: not supported by this daemon"}
 		}
-		*check = req.Check
-		dec := d.check(req.Check, d.Snapshot())
+		s := d.Snapshot()
+		dec := d.check(req.Check, s)
+		*dd = Decided{At: d.now(), Request: req.Check, Decision: &dec}
+		if s != nil && s.Host != nil {
+			dd.Pressure = s.Host.Pressure
+		}
 		return protocol.Reply{OK: true, Decision: &dec}
 	case protocol.OpRelease:
 		if d.release == nil {

@@ -559,3 +559,134 @@ func TestListenRefusesALinkedLock(t *testing.T) {
 		}
 	}
 }
+
+// pressured is a source whose host reads warn.
+type pressured struct{}
+
+func (pressured) Name() string { return "host" }
+func (pressured) Collect(context.Context) (daemon.Reading, error) {
+	return pressured{}, nil
+}
+func (pressured) Apply(s *protocol.Snapshot) { s.Host = &protocol.Host{Pressure: "warn"} }
+
+// serveDeciding serves a daemon at warn pressure whose checks answer dec,
+// each once ready is closed; release is what ending a lease answers. stop
+// ends the daemon and returns what OnDecision was given.
+func serveDeciding(t *testing.T, path string, dec protocol.Decision, ready <-chan struct{}, release bool) (stop func() []daemon.Decided) {
+	t.Helper()
+	d, err := daemon.New([]daemon.Source{pressured{}}, time.Second, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.SetCheck(func(*protocol.CheckRequest, *protocol.Snapshot) protocol.Decision {
+		<-ready
+		return dec
+	})
+	d.SetRelease(func(string) bool { return release })
+	d.SetDropTicket(func(string) bool { return true })
+	var mu sync.Mutex
+	var got []daemon.Decided
+	d.OnDecision(func(dd daemon.Decided) {
+		mu.Lock()
+		defer mu.Unlock()
+		got = append(got, dd)
+	})
+	d.Tick(context.Background())
+	ln, err := daemon.Listen(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- d.Serve(ctx, ln) }()
+	stop = sync.OnceValue(func() []daemon.Decided {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("Serve: %v", err)
+		}
+		return got
+	})
+	t.Cleanup(func() { stop() })
+	return stop
+}
+
+// Each answered check is handed on once, with its request, its decision and
+// the pressure it was decided at; no other op is (#35).
+func TestOnDecisionGetsEachCheckOnce(t *testing.T) {
+	path := sockPath(t)
+	ready := make(chan struct{})
+	close(ready)
+	stop := serveDeciding(t, path, protocol.Decision{Allow: true, Worktree: "w1", LeaseID: "lease-a-1"}, ready, true)
+	before := time.Now()
+	for _, r := range []protocol.Request{
+		{Op: protocol.OpPing}, {Op: protocol.OpStatus}, {Op: protocol.OpRelease, Release: "lease-a-1"},
+		{Op: protocol.OpCheck, Check: &protocol.CheckRequest{Kind: "container", Command: "docker run a"}},
+		{Op: protocol.OpCheck, Check: &protocol.CheckRequest{Kind: "container", Command: "docker run b"}},
+	} {
+		if _, err := client.Do(context.Background(), path, time.Second, r); err != nil {
+			t.Fatalf("%s: %v", r.Op, err)
+		}
+	}
+	got := stop()
+	if len(got) != 2 {
+		t.Fatalf("got %d decisions, want the 2 checks: %+v", len(got), got)
+	}
+	cmds := []string{got[0].Request.Command, got[1].Request.Command}
+	slices.Sort(cmds)
+	if !slices.Equal(cmds, []string{"docker run a", "docker run b"}) {
+		t.Errorf("commands %q", cmds)
+	}
+	for _, d := range got {
+		if !d.Decision.Allow || d.Decision.LeaseID != "lease-a-1" || d.Pressure != "warn" || d.Lost || d.Released ||
+			d.At.Before(before) || d.At.After(time.Now()) {
+			t.Errorf("got %+v (decision %+v)", d, d.Decision)
+		}
+	}
+}
+
+// A lost reply is handed on as lost, with whether its lease was released:
+// not one that binds by name, nor one no longer open (#35).
+func TestOnDecisionMarksALostReply(t *testing.T) {
+	const labelled, compose = `{"command":"docker run x","labelled":true}`, `{"kind":"compose","op":"up","command":"docker compose up"}`
+	for _, tt := range []struct {
+		name, check string
+		open, want  bool
+	}{
+		{"a labelled call's lease", labelled, true, true},
+		{"a lease no longer open", labelled, false, false},
+		{"a lease that binds by name", compose, true, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			path := sockPath(t)
+			ready := make(chan struct{})
+			stop := serveDeciding(t, path, protocol.Decision{Allow: true, LeaseID: "lease-a-1"}, ready, tt.open)
+			loseReply(t, path, tt.check, ready)
+			// The connection is accepted before the daemon stops.
+			if _, err := client.Ping(context.Background(), path, time.Second); err != nil {
+				t.Fatal(err)
+			}
+			if got := stop(); len(got) != 1 || !got[0].Lost || got[0].Released != tt.want {
+				t.Fatalf("got %+v, want one lost reply, released %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// A receiver that hangs holds up no reply: it runs after the write (#35).
+func TestAStalledOnDecisionDelaysNoReply(t *testing.T) {
+	path := sockPath(t)
+	stall := make(chan struct{})
+	serveWith(t, path, func(d *daemon.Daemon) {
+		d.SetCheck(func(*protocol.CheckRequest, *protocol.Snapshot) protocol.Decision {
+			return protocol.Decision{Allow: true}
+		})
+		d.OnDecision(func(daemon.Decided) { <-stall })
+	})
+	defer close(stall)
+	for range 3 {
+		rep, err := client.Do(context.Background(), path, time.Second, protocol.Request{Op: protocol.OpCheck, Check: &protocol.CheckRequest{Command: "docker run x"}})
+		if err != nil || rep.Decision == nil || !rep.Decision.Allow {
+			t.Fatalf("reply %+v, %v", rep, err)
+		}
+	}
+}

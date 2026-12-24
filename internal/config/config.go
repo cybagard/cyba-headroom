@@ -44,6 +44,7 @@ type Config struct {
 	Policy   Policy   `toml:"policy"`
 	Budget   Budget   `toml:"budget"`
 	Samples  Samples  `toml:"samples"`
+	Audit    Audit    `toml:"audit"`
 }
 
 // Samples controls the daemon's on-disk record of every tick (#55), which
@@ -56,6 +57,16 @@ type Samples struct {
 
 // SamplesDir is where the daemon writes samples.
 func (c Config) SamplesDir() string { return filepath.Join(c.Dir, "samples") }
+
+// Audit controls the daemon's on-disk record of every check it answers (#35).
+type Audit struct {
+	Enabled bool `toml:"enabled"`
+	// Retention is how long day files are kept.
+	Retention Duration `toml:"retention"`
+}
+
+// AuditDir is where the daemon writes the audit log.
+func (c Config) AuditDir() string { return filepath.Join(c.Dir, "audit") }
 
 // Daemon holds collection loop settings (R1).
 type Daemon struct {
@@ -251,6 +262,7 @@ func Defaults(dir string) Config {
 			MaxMacOSVMs:      2,
 		},
 		Samples: Samples{Enabled: true, Retention: Duration{30 * 24 * time.Hour}},
+		Audit:   Audit{Enabled: true, Retention: Duration{90 * 24 * time.Hour}},
 	}
 }
 
@@ -407,6 +419,9 @@ func (c Config) Validate() error {
 	}
 	if c.Samples.Enabled && c.Samples.Retention.Duration < 24*time.Hour {
 		errs = append(errs, errors.New("samples.retention must be at least 24h"))
+	}
+	if c.Audit.Enabled && c.Audit.Retention.Duration < 24*time.Hour {
+		errs = append(errs, errors.New("audit.retention must be at least 24h"))
 	}
 	if c.Budget.MaxMacOSVMs < 0 {
 		errs = append(errs, errors.New("budget.max_macos_vms must be >= 0"))

@@ -1,10 +1,12 @@
 package lease_test
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/cybagard/cyba-headroom/internal/lease"
 	"github.com/cybagard/cyba-headroom/internal/policy"
 	"github.com/cybagard/cyba-headroom/internal/protocol"
 )
@@ -1493,5 +1495,30 @@ func TestAStopThenUpWithinOneReadingReservesOnlyWhatItStarts(t *testing.T) {
 	observe(b, c, withComposeContainer(snap(), "db", "w1", gib/2))
 	if r := reserved(b); r != gib/2 {
 		t.Fatalf("reserved %d MiB once db is back, want 512", r>>20)
+	}
+}
+
+// docker start $(docker create -m 2g postgres), through events and a
+// reading: one reservation, the start's, bound, with nothing ungated or
+// logged (#376).
+func TestAStartOfACreateIsGatedWithOneReservation(t *testing.T) {
+	b, c, log := book(t)
+	b.Observe(snap())
+	made := b.Check(createOf("w1", 2*gib), snap(), cfg)
+	c.t = c.t.Add(time.Second)
+	st := startOf("w1", "db1")
+	st.Op, st.ContainerID, st.TakesOver = "start", "db1", made.LeaseID
+	started := b.Check(st, snap(), cfg)
+	if r := reserved(b); len(b.List()) != 1 || r != 2*gib {
+		t.Fatalf("leases = %+v, want one of 2 GiB", b.List())
+	}
+	b.ContainerEvent("start", "db1", "db1", map[string]string{protocol.LeaseLabel: made.LeaseID})
+	c.t = c.t.Add(time.Second)
+	b.Observe(withLabel(snap(), "db1", "postgres", made.LeaseID, "w1"))
+	if got, want := lease.Bindings(b, "db1"), []string{started.LeaseID}; !slices.Equal(got, want) {
+		t.Fatalf("db1 is bound by %q, want %q", got, want)
+	}
+	if u := b.Ungated(); len(u) != 0 || log.Len() != 0 {
+		t.Fatalf("ungated %+v, log: %s", u, log)
 	}
 }

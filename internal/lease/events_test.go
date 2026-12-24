@@ -1070,3 +1070,137 @@ func TestAContainerBackAfterMissedReadingsBindsHeld(t *testing.T) {
 		})
 	}
 }
+
+// createOf is a docker create through the shim: its container carries its
+// lease.
+func createOf(wt string, cost uint64) policy.Request {
+	return policy.Request{Worktree: wt, Kind: "container", Op: "create", Command: "docker create x", CostBytes: cost, Labelled: true}
+}
+
+// docker create, cp, rm: the removal releases the create's lease at once,
+// open or lapsed, with nothing logged above Debug (#376).
+func TestARemovalReleasesACreatesLease(t *testing.T) {
+	b, c, log := book(t)
+	b.Observe(snap())
+	d := b.Check(createOf("w1", 2*gib), snap(), cfg)
+	if len(b.List()) != 1 {
+		t.Fatalf("leases = %+v, want the create's", b.List())
+	}
+	c.t = c.t.Add(time.Second)
+	b.ContainerEvent("destroy", "Q", "q", map[string]string{protocol.LeaseLabel: d.LeaseID})
+	if l := b.List(); len(l) != 0 {
+		t.Fatalf("leases = %+v, want none", l)
+	}
+	c.t = c.t.Add(3 * time.Minute)
+	b.Observe(snap())
+	if log.Len() != 0 {
+		t.Fatalf("log: %s", log)
+	}
+}
+
+// A create never started or removed holds its cost to the timeout, then
+// lapses quietly, container or compose; a run whose container never
+// appears still warns (#376).
+func TestOnlyACreateLapsesQuietly(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		r     policy.Request
+		warns bool
+	}{
+		{"docker create", createOf("w1", 2*gib), false},
+		{"compose create", policy.Request{Worktree: "w1", Kind: "compose", Op: "create", Command: "docker compose create", CostBytes: 2 * gib, Target: "app"}, false},
+		{"docker run", policy.Request{Worktree: "w1", Kind: "container", Op: "run", Command: "docker run x", CostBytes: 2 * gib, Labelled: true}, true},
+		{"compose up", policy.Request{Worktree: "w1", Kind: "compose", Op: "up", Command: "docker compose up", CostBytes: 2 * gib, Target: "app"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, c, log := book(t)
+			b.Observe(snap())
+			b.Check(tc.r, snap(), cfg)
+			c.t = c.t.Add(2*time.Minute - time.Second)
+			b.Observe(snap())
+			if r := reserved(b); r != 2*gib {
+				t.Fatalf("reserved %d MiB before the timeout, want 2048", r>>20)
+			}
+			c.t = c.t.Add(time.Second)
+			b.Observe(snap())
+			if l := b.List(); len(l) != 0 {
+				t.Fatalf("leases = %+v past the timeout, want none", l)
+			}
+			if warned := strings.Contains(log.String(), "never appeared"); warned != tc.warns || !tc.warns && log.Len() != 0 {
+				t.Fatalf("warned %v, want %v: %s", warned, tc.warns, log)
+			}
+		})
+	}
+}
+
+// A lapsed create's container is removed: a start naming its lease finds
+// nothing to take over, and costs its own (#376).
+func TestARemovalDropsALapsedCreatesLease(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		removed bool
+		want    uint64
+	}{{"kept", false, 4 * gib}, {"removed", true, gib}} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, c, _ := book(t)
+			b.Observe(snap())
+			d := b.Check(createOf("w1", 4*gib), snap(), cfg)
+			c.t = c.t.Add(3 * time.Minute)
+			b.Observe(snap())
+			if tc.removed {
+				b.ContainerEvent("destroy", "Q", "q", map[string]string{protocol.LeaseLabel: d.LeaseID})
+			}
+			st := startOf("w1", "q")
+			st.ContainerID, st.TakesOver = "Q", d.LeaseID
+			b.Check(st, snap(), cfg)
+			if r := reserved(b); r != tc.want {
+				t.Fatalf("the start reserves %d MiB, want %d", r>>20, tc.want>>20)
+			}
+		})
+	}
+}
+
+// A removal frees a run's lease whose container never started, and leaves
+// one that bound its container to its die (#376).
+func TestARemovalChangesNothingForABoundLease(t *testing.T) {
+	b, c, log := book(t)
+	b.Observe(snap())
+	run := b.Check(req("w1", 2*gib), snap(), cfg)
+	other := b.Check(req("w1", gib), snap(), cfg)
+	lab := map[string]string{protocol.LeaseLabel: run.LeaseID}
+	b.ContainerEvent("start", "Q", "q", lab)
+	b.ContainerEvent("destroy", "Q", "q", lab)
+	b.ContainerEvent("destroy", "Z", "z", nil) // no label: no lease's
+	if got := worktrees(b); len(got) != 2 {
+		t.Fatalf("leases = %+v, want both", b.List())
+	}
+	b.ContainerEvent("die", "Q", "q", lab)
+	b.ContainerEvent("destroy", "Q", "q", lab)
+	if l := b.List(); len(l) != 1 || l[0].ID != other.LeaseID {
+		t.Fatalf("leases = %+v, want the other run's", l)
+	}
+	b.ContainerEvent("destroy", "O", "o", map[string]string{protocol.LeaseLabel: other.LeaseID})
+	c.t = c.t.Add(3 * time.Minute)
+	b.Observe(snap())
+	if l := b.List(); len(l) != 0 || log.Len() != 0 {
+		t.Fatalf("leases = %+v, log: %s", l, log)
+	}
+}
+
+// Room for one: the second worktree's create is denied, and allowed right
+// after the first's container is removed (#376, R10).
+func TestARemovalMakesRoomForAnotherWorktreesCreate(t *testing.T) {
+	b, _, _ := book(t)
+	b.Observe(snap()) // 8 GiB
+	first := b.Check(createOf("w1", 5*gib), snap(), cfg)
+	if !first.Allow {
+		t.Fatalf("first create: %+v", first)
+	}
+	if d := b.Check(createOf("w2", 5*gib), snap(), cfg); d.Allow {
+		t.Fatalf("second create allowed beside the first: %+v", d)
+	}
+	b.ContainerEvent("destroy", "Q", "q", map[string]string{protocol.LeaseLabel: first.LeaseID})
+	if d := b.Check(createOf("w2", 5*gib), snap(), cfg); !d.Allow {
+		t.Fatalf("second create after the removal: %+v", d)
+	}
+}

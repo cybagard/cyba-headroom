@@ -604,20 +604,23 @@ func (s *Source) Clock(ctx context.Context) (int64, error) {
 	return t.UnixNano(), nil
 }
 
-// EventsPath streams container starts, stops and exits (#67).
-var EventsPath = "/events?" + url.Values{"filters": {`{"event":["start","stop","kill","die"],"type":["container"]}`}}.Encode()
+// EventsPath streams container starts, stops, exits (#67) and removals
+// (#376).
+var EventsPath = "/events?" + url.Values{"filters": {`{"event":["start","stop","kill","die","destroy"],"type":["container"]}`}}.Encode()
 
 // PodmanEventsPath is EventsPath with restarts as well: a Podman engine
-// sends no stop, and a restart tells its restarts from them (#335).
-var PodmanEventsPath = "/events?" + url.Values{"filters": {`{"event":["start","stop","kill","die","restart"],"type":["container"]}`}}.Encode()
+// sends no stop, and a restart tells its restarts from them (#335). It
+// names a removal remove (#376).
+var PodmanEventsPath = "/events?" + url.Values{"filters": {`{"event":["start","stop","kill","die","restart","remove"],"type":["container"]}`}}.Encode()
 
 // ErrBadSince is Docker refusing an events stream's since: the caller asks
 // again without it (#146).
 var ErrBadSince = errors.New("docker: events: since refused")
 
-// Events streams Docker's container start and die events to fn, with the
-// container's ID, the event's time in Unix nanoseconds (0 if Docker gave
-// none) and the container's attributes (its labels, and name), until ctx
+// Events streams Docker's container start, stop, kill, die and destroy
+// (removal, #376) events to fn, with the container's ID, the event's time
+// in Unix nanoseconds (0 if Docker gave none) and the container's
+// attributes (its labels, and name), until ctx
 // ends or the stream drops: it always returns an error, and the caller
 // reconnects. Events are what a 5 s reading misses: a container that lives
 // between two readings. With since > 0, Docker first replays the events
@@ -625,7 +628,8 @@ var ErrBadSince = errors.New("docker: events: since refused")
 // until > 0 as well, the stream ends after the events up to until, that
 // one included, and a stream that ends so returns nil (#170). A Podman
 // engine sends no stop: its die then start with no restart between is
-// delivered as a die, a stop dated at it, then the start (#335).
+// delivered as a die, a stop dated at it, then the start (#335), and its
+// remove is delivered as a destroy.
 func (s *Source) Events(ctx context.Context, since, until int64, fn func(action, id string, timeNano int64, attrs map[string]string)) error {
 	if s.socket == "" {
 		return errors.New("docker: socket unknown")
@@ -682,8 +686,11 @@ func (s *Source) Events(ctx context.Context, since, until int64, fn func(action,
 			if stopAt, ok := stops.see(ev.Action, id, at); ok {
 				fn("stop", id, stopAt, ev.Actor.Attributes)
 			}
+			if ev.Action == "remove" {
+				ev.Action = "destroy"
+			}
 		}
-		if ev.Action == "start" || ev.Action == "stop" || ev.Action == "kill" || ev.Action == "die" {
+		if ev.Action == "start" || ev.Action == "stop" || ev.Action == "kill" || ev.Action == "die" || ev.Action == "destroy" {
 			fn(ev.Action, id, at, ev.Actor.Attributes)
 		}
 	}

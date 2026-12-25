@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -581,6 +582,29 @@ func TestInspectResolvesAContainer(t *testing.T) {
 	}
 }
 
+// A Docker engine is asked for removals too, and one comes with the
+// container's labels (#376).
+func TestEventsStreamsRemovals(t *testing.T) {
+	u, err := url.Parse(docker.EventsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f := u.Query().Get("filters"); !strings.Contains(f, `"destroy"`) {
+		t.Errorf("filters = %s, want destroy asked for", f)
+	}
+	sock, _ := engine(t, map[string]string{
+		docker.EventsPath: `{"Type":"container","Action":"destroy","Actor":{"ID":"abc","Attributes":{"name":"quick","dev.headroom.lease":"lease-1-2"}},"time":1700000000,"timeNano":1700000000000000001}
+`,
+	})
+	var got []string
+	_ = docker.New(sock, nil).Events(context.Background(), 0, 0, func(action, id string, timeNano int64, attrs map[string]string) {
+		got = append(got, fmt.Sprint(action, " ", id, " ", attrs["dev.headroom.lease"], " ", timeNano))
+	})
+	if want := []string{"destroy abc lease-1-2 1700000000000000001"}; fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("events = %q, want %q", got, want)
+	}
+}
+
 func TestEventsStreamsContainerStartsAndExits(t *testing.T) {
 	sock, _ := engine(t, map[string]string{
 		docker.EventsPath: `{"Type":"container","Action":"start","Actor":{"ID":"abc","Attributes":{"name":"quick","dev.headroom.lease":"lease-1-2"}},"time":1700000000,"timeNano":1700000000000000001}
@@ -646,6 +670,33 @@ func TestEventsMakeUpPodmansStops(t *testing.T) {
 		"die 3 db 137 1794208360100000000", "stop 3 db  1794208360100000000", "start 3 db  1794208361200000000",
 		"die 4 crashy 1 1794208362100000000", "start 4 crashy  1794208362400000000",
 		"die 5 api 137 1794208363200000000", "start 5 api  1794208363300000000",
+	}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("events = %q, want %q", got, want)
+	}
+}
+
+// Podman names a removal remove, and sends no destroy, nor anything for a
+// filter that asks for one: recorded from 6.1 around podman create then rm,
+// and podman run --rm. It is delivered as Docker's destroy, with the
+// container's labels (#376).
+func TestEventsReadPodmansRemovals(t *testing.T) {
+	u, err := url.Parse(docker.PodmanEventsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f := u.Query().Get("filters"); !strings.Contains(f, `"remove"`) {
+		t.Errorf("filters = %s, want remove asked for", f)
+	}
+	sock, _ := engine(t, map[string]string{docker.PodmanEventsPath: "events-podman-remove.jsonl"})
+	var got []string
+	_ = docker.NewKind(sock, protocol.EnginePodman).Events(context.Background(), 0, 0, func(action, id string, timeNano int64, attrs map[string]string) {
+		got = append(got, fmt.Sprint(action, " ", id[len(id)-1:], " ", attrs["name"], " ", attrs["dev.headroom.lease"], " ", timeNano))
+	})
+	want := []string{
+		"destroy 1 made lease-1-2 1794208400000000001",
+		"start 2 quick lease-3-4 1794208401000000001", "die 2 quick lease-3-4 1794208401000000002",
+		"destroy 2 quick lease-3-4 1794208401000000003",
 	}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("events = %q, want %q", got, want)

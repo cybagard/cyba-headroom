@@ -302,3 +302,60 @@ func TestAReplayFallsBackAsBefore(t *testing.T) {
 		})
 	}
 }
+
+// labelledEvents is fakeEvents whose events carry a lease's label.
+type labelledEvents struct {
+	*fakeEvents
+	lease string
+}
+
+func (f labelledEvents) Events(ctx context.Context, since, until int64, fn func(action, id string, timeNano int64, attrs map[string]string)) error {
+	return f.fakeEvents.Events(ctx, since, until, func(action, id string, timeNano int64, attrs map[string]string) {
+		attrs[protocol.LeaseLabel] = f.lease
+		fn(action, id, timeNano, attrs)
+	})
+}
+
+// A created container's removal reaches the book, live or in the replay
+// after a reconnect, with its labels: its lease is released (#376).
+func TestARemovalReleasesACreatesLeaseLiveAndReplayed(t *testing.T) {
+	const gib = 1 << 30
+	vm := func(at time.Time) int64 { return at.Add(-3 * time.Second).UnixNano() }
+	y := fakeEvent{"kill", "y", "y", vm(h0)}
+	rm := fakeEvent{"destroy", "Q", "q", vm(h0.Add(time.Second))}
+	for _, tc := range []struct {
+		name    string
+		streams []fakeStream
+		at      time.Time // of the removal, as the book gets it
+	}{
+		{"live", []fakeStream{{events: []fakeEvent{y, rm}}}, time.Time{}},
+		{"replayed", []fakeStream{{events: []fakeEvent{y}}, {events: []fakeEvent{y, rm}}, {}}, h0.Add(time.Second)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := h0
+			book := lease.New(2*time.Minute, func() time.Time { return now }, discardLog())
+			headroom := int64(8 * gib)
+			d := book.Check(policy.Request{Worktree: "w1", Kind: "container", Op: "create", Command: "docker create x", CostBytes: gib, Labelled: true},
+				&protocol.Snapshot{Host: &protocol.Host{TotalBytes: 64 * gib, Pressure: "normal"}, Budget: &protocol.Budget{TotalBytes: 64 * gib, HeadroomBytes: &headroom}, CollectedAt: now},
+				policy.Config{PressureGuard: "critical", DefaultContainerBytes: gib})
+			if len(book.List()) != 1 {
+				t.Fatalf("create: %+v, leases %+v", d, book.List())
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			f := &fakeEvents{streams: tc.streams, cancel: cancel, vmNow: func() int64 { return vm(now) }}
+			var removed []time.Time
+			followEvents(ctx, labelledEvents{f, d.LeaseID}, func(at time.Time, action, id, name string, labels map[string]string) {
+				if action == "destroy" {
+					removed = append(removed, at)
+				}
+				book.ContainerEventAt(at, action, id, name, labels)
+			}, func() time.Time { return now }, discardLog(), func(context.Context, time.Duration) { now = now.Add(2 * time.Second) })
+			if len(removed) != 1 || !removed[0].Equal(tc.at) {
+				t.Errorf("removals reached the book at %v, want one at %v", removed, tc.at)
+			}
+			if l := book.List(); len(l) != 0 {
+				t.Errorf("leases = %+v, want none", l)
+			}
+		})
+	}
+}

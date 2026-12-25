@@ -12,7 +12,8 @@ import (
 	"github.com/cybagard/cyba-headroom/internal/source/docker"
 )
 
-// Eventer streams Docker's container starts and exits: the Docker source.
+// Eventer streams Docker's container starts, exits and removals: the
+// Docker source.
 type Eventer interface {
 	Events(ctx context.Context, since, until int64, fn func(action, id string, timeNano int64, attrs map[string]string)) error
 	Clock(ctx context.Context) (vmNano int64, err error)

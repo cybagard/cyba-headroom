@@ -262,6 +262,9 @@ type entry struct {
 	// waited for (Compose saw that running too), so binding nothing (other
 	// leases hold the stack) is no failure.
 	idle bool
+	// create is set for a create's lease (container or compose): its call
+	// starts nothing, so no container appearing is no failure (#376).
+	create bool
 	// starting are the services of its stack that were down at its check,
 	// which its call starts (Book.downServices).
 	starting map[string]bool
@@ -756,6 +759,7 @@ func (b *Book) check(r policy.Request, current *protocol.Snapshot, c policy.Conf
 		},
 		cost: d.CostBytes, bound: map[string]bool{}, adopted: map[string]bool{}, dead: map[string]deaths{}, macOS: r.MacOS, pid: r.PID,
 		labelled: r.Labelled, name: r.Name, target: r.Target, guessed: r.Kind == "compose" && r.Guessed,
+		create: r.Op == "create",
 	}
 	if idle {
 		e.cost, e.idle = 0, true // it starts nothing new
@@ -1546,7 +1550,8 @@ func readingBegan(s *protocol.Snapshot) (began time.Time, fresh bool) {
 
 // ContainerEvent takes Docker's word that a container started or exited
 // (#67): one that lives between two readings still binds the lease its
-// call took, and its exit ends that lease at once. An event only binds:
+// call took, and its exit ends that lease at once, as its removal does one
+// whose container never started (#376). A start only binds:
 // whether an unbound container was gated is the next reading's to judge.
 func (b *Book) ContainerEvent(action, id, name string, labels map[string]string) {
 	b.ContainerEventAt(time.Time{}, action, id, name, labels)
@@ -1658,6 +1663,24 @@ func (b *Book) ContainerEventAt(at time.Time, action, id, name string, labels ma
 			return true
 		})
 		b.markDead(r.key, now)
+	case "destroy":
+		// Removed before it started (docker create, cp, rm): the lease its
+		// label names waits for nothing. One that bound it is left to its
+		// die (#376). One the events say ran may have bound none, its lease
+		// lapsed: a reading begun before its die may still list it, and the
+		// lease vouches for it.
+		if sn := b.seen[r.key]; sn.died || !sn.started.IsZero() {
+			return
+		}
+		for _, list := range []*[]*entry{&b.open, &b.lapsed} {
+			*list = slices.DeleteFunc(*list, func(e *entry) bool {
+				if !e.labelled || e.ID != r.lease || len(e.bound) > 0 {
+					return false
+				}
+				b.log.Debug("lease ended: its container was removed before it started", "lease", e.ID, "worktree", e.Worktree, "command", e.Command)
+				return true
+			})
+		}
 	}
 }
 
@@ -1696,6 +1719,11 @@ func (b *Book) expire(now time.Time) {
 			// pulls (entry.guessed): it held its cost to the timeout, and
 			// lapses quietly.
 			b.log.Debug("lease with a guessed key ended at its timeout", "lease", e.ID, "worktree", e.Worktree, "command", e.Command)
+		case e.create:
+			// Created and never started, or its image still pulls: it held
+			// its cost to the timeout, and lapses, so a later start takes it
+			// over (#376).
+			b.log.Debug("lease of a create ended at its timeout", "lease", e.ID, "worktree", e.Worktree, "command", e.Command)
 		default:
 			b.log.Warn("lease expired: its container or VM never appeared", "lease", e.ID, "worktree", e.Worktree,
 				"command", e.Command, "bytes", e.cost, "age", now.Sub(e.Created).Round(time.Second))

@@ -20,7 +20,7 @@ Measure a two-week baseline with observe mode only, then two weeks with the gate
 
 The daemon writes one JSON line per check it answers to `~/.config/headroom/audit/YYYY-MM-DD.jsonl`, gzipped after the day (#35; the fields are `Record` in `internal/audit`).
 
-- **A waiting call** (`BUDGET_WAIT=1`) is one record per poll, sharing a `ticket`. The first is when it queued; an `allow` with that ticket is its success. With no later record it gave up or timed out: the log cannot tell which.
+- **A waiting call** (`BUDGET_WAIT=1`) is one record per poll, sharing a `ticket`. The first is when it queued; an `allow` with that ticket is its success. With no later record it gave up or timed out: the log cannot tell which. A call that gets a new ticket (the daemon restarted, or its ticket expired) shows as two calls, the first as "gave up".
 - **A manual call** has no `worktree`.
 - **A lost reply** (`"reply":"lost"`) ran ungated: count it as neither an allow nor a deny. `released` says whether its lease was ended.
 - **Not recorded:** calls that never reach the daemon (daemon unreachable, remote engine, config error, an option the shim does not know). Evidence for these is the `ungated` list in the samples and the daemon's start and stop lines in `daemon.log`.
@@ -36,7 +36,7 @@ gzcat -f ~/.config/headroom/audit/*.jsonl* | jq -nRc '
      reasons: ([.[].reasons[]?.code] | unique)}'
 ```
 
-`fromjson?` skips a line a crash cut short. A crash while a day is gzipped can leave that day's records twice; `audit.Read` drops the repeats, this recipe does not.
+`fromjson?` skips a line a crash cut short. A crash while a day is gzipped can leave that day's records twice; `audit.Read` drops the repeats, this recipe does not. When a day has both `D.jsonl` and `D.jsonl.gz`, this recipe reads the plain file first, so a wait in the archive whose allow is only in the plain file shows as "gave up"; `audit.Read` reads the archive first.
 
 ### Metrics from the audit log
 

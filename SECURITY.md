@@ -32,4 +32,4 @@ The daemon also writes an audit log, with mode 0600 in a directory with mode 070
 - the memory figures and the memory pressure of the decision;
 - the lease ID, the ticket and the reply status of the call.
 
-The first words stop before the first flag and before a word that contains `=` or `@`. They can include the name of an image, a container, a Compose service or a VM. The text of a reason can name containers and VMs. The audit log never holds flags, other arguments, environment or the working directory of the call.
+The first words stop before the first flag and before a word that contains `=` or `@`. They can include the name of an image, a container, a Compose service or a VM. For `headroom check -- cmd...`, they can include plain arguments, so a secret that is a plain second or third word is stored. The text of a reason can name containers and VMs. The text of a `vm_slots` reason can also name the worktree that holds each macOS VM and give the state of its agents. The audit log never holds flags, words of the command after the third, environment or the working directory of the call.

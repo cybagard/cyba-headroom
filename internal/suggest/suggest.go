@@ -32,6 +32,9 @@ type Options struct {
 	// Current are the budget parameters in use, for values that cannot be
 	// learned yet.
 	Current budget.Params
+	// StartBytes is what a start costs in the replay that vetoes values: the
+	// default container's cost.
+	StartBytes uint64
 }
 
 // Minimum evidence.
@@ -47,6 +50,10 @@ const (
 	headroomMarginGiB = 1.0
 	idleModelAfter    = time.Hour
 )
+
+// maxFalseDenies is the share of the working samples at normal pressure in
+// which a value may deny a start; above it, the value is not usable (#338).
+const maxFalseDenies = 0.01
 
 // Day summarises one local day of samples.
 type Day struct {
@@ -109,6 +116,8 @@ type Aggregator struct {
 	dockerSpan, lmIdleSpan, ollIdleSpan time.Duration
 	// Samples at which pressure turned warn, or critical, from normal.
 	warnOnsets, critOnsets []samples.Sample
+	// What the veto replays, at normal pressure and at warn.
+	calm, warn []replayed
 
 	// worktreePeak is each worktree's peak use (containers + Tart VMs'
 	// configured memory) per day.
@@ -189,6 +198,14 @@ func (a *Aggregator) Add(s samples.Sample) {
 	}
 	if s.Host != nil && s.Host.Pressure == "normal" {
 		a.maxCalmWorking = max(a.maxCalmWorking, working)
+	}
+	if h := s.Host; h != nil {
+		switch h.Pressure {
+		case "normal":
+			a.calm = append(a.calm, a.replayed(s))
+		case "warn":
+			a.warn = append(a.warn, a.replayed(s))
+		}
 	}
 	if l := s.LMStudio; l != nil {
 		for _, m := range l.Models {
@@ -346,7 +363,13 @@ func (a *Aggregator) Result() Result {
 	for _, v := range []Value{a.hostBaseline(), a.dockerOverhead(), a.lmStudioIdle(), a.ollamaIdle()} {
 		r.Values = append(r.Values, limit(gate(v)))
 	}
-	r.Values = append(r.Values, limit(gate(a.minHeadroom(a.params(r.Values)))), limit(gate(a.perWorktreeCap())))
+	// A baseline is judged on its own, a floor with the baseline that
+	// survived (#338).
+	r.Values[0] = a.veto(r.Values[0], a.params(r.Values), 0)
+	p := a.params(r.Values)
+	floor := limit(gate(a.minHeadroom(p)))
+	floor = a.veto(floor, p, config.GiB(floor.GB))
+	r.Values = append(r.Values, floor, limit(gate(a.perWorktreeCap())))
 	r.Advice = append(r.Advice, a.pressureAdvice()...)
 	r.Advice = append(r.Advice, a.concurrencyAdvice()...)
 	r.Advice = append(r.Advice, a.dockerAdvice()...)

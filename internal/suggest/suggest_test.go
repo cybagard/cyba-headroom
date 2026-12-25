@@ -11,8 +11,9 @@ import (
 	"github.com/cybagard/cyba-headroom/internal/suggest"
 )
 
+// aggregate suggests for a container that costs 1 GiB by default.
 func aggregate(ss ...[]samples.Sample) suggest.Result {
-	a := suggest.New(suggest.Options{Interval: tick, Loc: time.UTC, Current: budget.Params{}})
+	a := suggest.New(suggest.Options{Interval: tick, Loc: time.UTC, Current: budget.Params{}, StartBytes: gib})
 	for _, s := range ss {
 		for _, x := range s {
 			a.Add(x)
@@ -412,14 +413,14 @@ func TestMinHeadroomReplaysTheSuggestedOllamaIdle(t *testing.T) {
 			if idle && i%2 == 0 {
 				s.Ollama = &samples.Ollama{FootprintBytes: u64(3 * gib)}
 			}
-			if i%100 == 1 && i < 500 { // warn onsets, a 1 GiB model loaded
+			if i%100 == 1 && i < 500 { // warn onsets, a 10 GiB model loaded
 				s.Host.Pressure = "warn"
-				s.Ollama = &samples.Ollama{FootprintBytes: u64(gib), Models: []samples.OllamaModel{{Name: "m", SizeBytes: gib}}}
+				s.Ollama = &samples.Ollama{FootprintBytes: u64(10 * gib), Models: []samples.OllamaModel{{Name: "m", SizeBytes: 10 * gib}}}
 			}
 		})
 	}
 	with, without := value(t, aggregate(withIdle(true)), "min_headroom_gb"), value(t, aggregate(withIdle(false)), "min_headroom_gb")
-	// Reserved at the onsets: 3 + 1 GiB with the suggested idle, 1 GiB
+	// Reserved at the onsets: 3 + 10 GiB with the suggested idle, 10 GiB
 	// with the current 0.
 	if !with.OK || !without.OK || without.GB-with.GB != 3 {
 		t.Fatalf("min headroom with idle Ollama %+v, without %+v", with, without)
@@ -522,12 +523,18 @@ func TestModelAdviceCountsTheHoursOfCountedDays(t *testing.T) {
 func TestValueAboveTheConfigLimitIsNotUsable(t *testing.T) {
 	withIdle := func(footprint uint64) []samples.Sample {
 		return threeDays(func(s *samples.Sample, i int) {
-			if footprint > 0 && i%2 == 0 {
-				s.Ollama = &samples.Ollama{FootprintBytes: u64(footprint)}
+			if i >= 500 {
+				return
 			}
-			if i%100 == 1 && i < 500 { // warn onsets, Ollama running
+			switch n := i % 100; {
+			case n == 1: // warn onsets, a model loaded
 				s.Host.Pressure = "warn"
-				s.Ollama = &samples.Ollama{FootprintBytes: u64(gib), Models: []samples.OllamaModel{{Name: "m", SizeBytes: gib}}}
+				s.Ollama = &samples.Ollama{FootprintBytes: u64(10 * gib), Models: []samples.OllamaModel{{Name: "m", SizeBytes: 10 * gib}}}
+			case n > 1 && n < 12: // still at warn, the model unloaded
+				s.Host.Pressure = "warn"
+				if footprint > 0 {
+					s.Ollama = &samples.Ollama{FootprintBytes: u64(footprint)}
+				}
 			}
 		})
 	}
@@ -536,7 +543,7 @@ func TestValueAboveTheConfigLimitIsNotUsable(t *testing.T) {
 		t.Fatalf("ollama idle = %+v", v)
 	}
 	with, without := value(t, r, "min_headroom_gb"), value(t, aggregate(withIdle(0)), "min_headroom_gb")
-	if !with.OK || with != without {
+	if !with.OK || !without.OK || with.GB != without.GB {
 		t.Fatalf("min headroom with the absurd idle %+v, without %+v", with, without)
 	}
 }

@@ -175,8 +175,11 @@ func TestSecondWriteKeepsTheOriginalBackup(t *testing.T) {
 func TestWriteLeavesOutAValueAboveTheLimit(t *testing.T) {
 	dir, env := suggestEnv(t)
 	writeSamples(t, dir, []int{3, 2, 1}, 2, func(s *samples.Sample) {
-		absurd := uint64(1 << 62)
-		s.Ollama = &samples.Ollama{FootprintBytes: &absurd}
+		if s.T.Minute()%10 == 0 { // at warn, so that it vetoes no value (#338)
+			absurd := uint64(1 << 62)
+			s.Host.Pressure = "warn"
+			s.Ollama = &samples.Ollama{FootprintBytes: &absurd}
+		}
 	})
 	code, out, stderr := run(t, env, "headroom", "suggest", "--write")
 	if code != 0 || !strings.Contains(out, "# ollama_idle_gb: not usable") {
@@ -224,6 +227,30 @@ func TestWriteLeavesOutAPolicyValueAboveTheLimit(t *testing.T) {
 	}
 	b, _ := os.ReadFile(filepath.Join(dir, "config.toml"))
 	if !strings.Contains(string(b), "host_baseline_gb = 6") || strings.Contains(string(b), "min_headroom_gb") || strings.Contains(string(b), "per_worktree_cap_gb") {
+		t.Fatalf("config:\n%s", b)
+	}
+}
+
+// A value that would deny too many starts at normal pressure prints commented
+// out, and --write leaves it out and keeps the user's own (#338). The start
+// costs the config's default_container_gb.
+func TestWriteLeavesOutAVetoedValue(t *testing.T) {
+	dir, env := suggestEnv(t)
+	writeSamples(t, dir, []int{3, 2, 1}, 2, func(s *samples.Sample) {
+		if s.T.Minute()%10 == 0 {
+			s.Host.Pressure = "warn"
+		}
+	})
+	// Headroom is 64 − 6 = 58 GB throughout: the baseline leaves room for a
+	// start of 8 GB, and a floor of 59 GB never does.
+	orig := "[policy]\nmin_headroom_gb = 2\ndefault_container_gb = 8\n"
+	_ = os.WriteFile(filepath.Join(dir, "config.toml"), []byte(orig), 0o600)
+	code, out, stderr := run(t, env, "headroom", "suggest", "--write")
+	if code != 0 || !strings.Contains(out, "\n# min_headroom_gb: not usable: 59 GB would deny a 8 GB start in 100.0% of the working time at normal pressure\n") {
+		t.Fatalf("exit %d, stderr %s, out:\n%s", code, stderr, out)
+	}
+	b, _ := os.ReadFile(filepath.Join(dir, "config.toml"))
+	if !strings.Contains(string(b), "host_baseline_gb = 6") || !strings.Contains(string(b), "min_headroom_gb = 2\n") {
 		t.Fatalf("config:\n%s", b)
 	}
 }

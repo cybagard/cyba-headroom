@@ -25,6 +25,7 @@ import (
 
 	"github.com/cybagard/cyba-headroom/internal/agents"
 	"github.com/cybagard/cyba-headroom/internal/attribution"
+	"github.com/cybagard/cyba-headroom/internal/audit"
 	"github.com/cybagard/cyba-headroom/internal/binpath"
 	"github.com/cybagard/cyba-headroom/internal/budget"
 	"github.com/cybagard/cyba-headroom/internal/client"
@@ -358,9 +359,19 @@ func runDaemon(e Env) int {
 			f(s)
 		}
 	})
+	// The audit log stops after Serve, which waits for the last replies, so
+	// their records are written too.
+	auditCtx, stopAudit := context.WithCancel(context.Background())
+	defer stopAudit()
+	if cfg.Audit.Enabled {
+		w := audit.NewWriter(cfg.AuditDir(), cfg.Audit.Retention.Duration, log)
+		d.OnDecision(w.Offer)
+		wg.Go(func() { w.Run(auditCtx) })
+	}
 	wg.Go(func() { d.Run(ctx, cfg.Daemon.Interval.Duration) })
 	err = d.Serve(ctx, ln)
 	stop()
+	stopAudit()
 	wg.Wait()
 	if err != nil {
 		log.Error("daemon stopped", "err", err)
@@ -573,7 +584,8 @@ func usage(w io.Writer) {
                       run the daemon as a LaunchAgent; copies this binary to
                       PATH (default ~/.local/bin/headroom)
   headroom uninstall [--bin PATH]
-                      remove the agent and binary; keeps config, samples, logs
+                      remove the agent and binary; keeps config, samples,
+                      audit log, logs
   headroom logs [-f]  show (or follow) the daemon's log
   headroom suggest [--since 14d] [--write]
                       suggest [budget] and [policy] values from the recorded

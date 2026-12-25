@@ -133,7 +133,7 @@ No layer sees the others. Orca knows an agent is "working", not that it holds 6 
 - **Tart disk view.** Disk usage per Tart clone, flagging clones whose worktree no longer exists.
 - **LM Studio swap counter.** Model loads and evictions in the last hour, with which agent's request triggered them where inferable.
 - **MCP tool.** `budget.check` / `budget.status` so agents can ask before planning work.
-- **Audit log.** Every allow / deny / wait decision with worktree, command and numbers.
+- [x] **Audit log.** Every allow / deny / wait decision with worktree, command and numbers (#35): `audit/YYYY-MM-DD.jsonl` in the config directory, read as [Success metrics](04-metrics.md#reading-the-audit-log) shows.
 
 ### Future (P2)
 

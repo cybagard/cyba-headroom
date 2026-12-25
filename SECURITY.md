@@ -23,3 +23,13 @@ The daemon writes the sample files with mode 0600. The samples hold these data:
 - the names of containers and VMs that started without a check.
 
 The samples hold no other container labels. They never hold environment or command lines.
+
+The daemon also writes an audit log, with mode 0600 in a directory with mode 0700. The audit log holds one record for each call that the daemon answers. The daemon compresses the file of a day after that day and deletes it after 90 days. To change these settings, see [Configuration](README.md#configuration). A record holds these data:
+
+- the time, the decision and the reasons for it;
+- the ID of the worktree, which contains its path, and how the daemon found it;
+- the kind of the call, its subcommand and the first words of the command, three at most;
+- the memory figures and the memory pressure of the decision;
+- the lease ID, the ticket and the reply status of the call.
+
+The first words stop before the first flag and before a word that contains `=` or `@`. They can include the name of an image, a container, a Compose service or a VM. The text of a reason can name containers and VMs. The audit log never holds flags, other arguments, environment or the working directory of the call.

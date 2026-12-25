@@ -345,7 +345,7 @@ func (in *installer) waitUp(ctx context.Context) bool {
 }
 
 // uninstall stops the agent and removes it and the binary install copied. Config,
-// samples and logs stay: weeks of samples are worth keeping.
+// samples, audit log and logs stay: weeks of records are worth keeping.
 func (in *installer) uninstall(ctx context.Context) int {
 	// Homebrew's agent alone: removing its shims would leave its daemon
 	// running ungated (#186). With both, ours goes, as doctor advises.
@@ -465,7 +465,7 @@ func (in *installer) uninstall(ctx context.Context) int {
 			p := filepath.Join(cfgDir, e.Name())
 			return p != lock && p != lock+".reported"
 		}) {
-		fmt.Fprintf(in.out, "  config   %s\n  samples  %s\n", cfgDir, filepath.Join(cfgDir, "samples"))
+		fmt.Fprintf(in.out, "  config   %s\n  samples  %s\n  audit    %s\n", cfgDir, filepath.Join(cfgDir, "samples"), filepath.Join(cfgDir, "audit"))
 	}
 	dir, _, _ := logPaths(in.home)
 	fmt.Fprintf(in.out, "  logs     %s\n", dir)

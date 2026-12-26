@@ -162,12 +162,12 @@ func gate(e Env, name, bin string, c shim.Call, getenv func(string) string) gate
 	if remote {
 		return gated{proceed: true}
 	}
-	cfg, err := config.Load(getenv)
+	h := e.withDefaults()
+	cfg, err := config.Load(h.shimConfigEnv(getenv))
 	if err != nil {
 		notGated(e, "config: "+oneLine(err), c.Command)
 		return gated{proceed: true}
 	}
-	h := e.withDefaults()
 	if c.Guessed {
 		// What it starts is a guess: which machine, pods or container, not
 		// the default's to size or key (R7, #230 plan amendment 4, #241).
@@ -350,6 +350,36 @@ func gate(e Env, name, bin string, c shim.Call, getenv func(string) string) gate
 			return interrupted(sig)
 		}
 	}
+}
+
+// shimConfigEnv is getenv for loading a shim call's config: with no
+// HEADROOM_CONFIG_DIR, a shim in an install's default shim dir,
+// <X>/headroom/shims, names <X>/headroom, so a call whose XDG_CONFIG_HOME or
+// HOME is changed or unset still reaches that install's daemon (#395). A
+// custom shim_dir may end the same: only a dir that holds d.sock or
+// config.toml counts.
+func (e Env) shimConfigEnv(getenv func(string) string) func(string) string {
+	self, err := e.executable()
+	if err != nil || getenv("HEADROOM_CONFIG_DIR") != "" {
+		return getenv
+	}
+	shims := filepath.Dir(filepath.Clean(self))
+	dir := filepath.Dir(shims)
+	def := config.Defaults(dir)
+	if shims != def.ShimDir || filepath.Base(dir) != "headroom" {
+		return getenv
+	}
+	for _, f := range []string{def.Socket, filepath.Join(dir, config.FileName)} {
+		if _, err := e.stat(f); err == nil {
+			return func(k string) string {
+				if k == "HEADROOM_CONFIG_DIR" {
+					return dir
+				}
+				return getenv(k)
+			}
+		}
+	}
+	return getenv
 }
 
 // podmanMachineMemory is the memory podman machine init gives a machine

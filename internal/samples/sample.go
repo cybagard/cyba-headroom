@@ -48,7 +48,7 @@ type Sample struct {
 	Worktrees    []Worktree `json:"worktrees,omitempty"`
 }
 
-// Host is the host's memory state.
+// Host is the host's memory state and load.
 type Host struct {
 	TotalBytes      uint64   `json:"total_bytes"`
 	UsedBytes       *uint64  `json:"used_bytes,omitempty"`
@@ -59,6 +59,12 @@ type Host struct {
 	SwapUsedBytes   uint64   `json:"swap_used_bytes"`
 	SwapinsPerSec   *float64 `json:"swapins_per_sec,omitempty"`
 	SwapoutsPerSec  *float64 `json:"swapouts_per_sec,omitempty"`
+	// CPUs, Load1 and Load5 are protocol.Host's: the core count and the load
+	// averages to compare with it. Absent when unknown, and in samples
+	// written before #384.
+	CPUs  int      `json:"cpus,omitempty"`
+	Load1 *float64 `json:"load1,omitempty"`
+	Load5 *float64 `json:"load5,omitempty"`
 }
 
 // Engine is one container engine's state and its containers.
@@ -196,6 +202,7 @@ func FromSnapshot(s *protocol.Snapshot) Sample {
 			CompressorBytes: h.CompressorBytes, CompressedBytes: h.CompressedBytes,
 			Pressure: h.Pressure, FreePercent: h.FreePercent, SwapUsedBytes: h.SwapUsedBytes,
 			SwapinsPerSec: h.SwapinsPerSec, SwapoutsPerSec: h.SwapoutsPerSec,
+			CPUs: h.CPUs, Load1: h.Load1, Load5: h.Load5,
 		}
 	}
 	for _, e := range s.Engines {

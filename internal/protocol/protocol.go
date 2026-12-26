@@ -703,6 +703,10 @@ type Host struct {
 	TotalBytes uint64 `json:"total_bytes"`
 	// CPUs is the logical core count (hw.logicalcpu); 0 when unknown.
 	CPUs int `json:"cpus"`
+	// Load1 and Load5 are the 1- and 5-minute load averages (vm.loadavg);
+	// absent when unknown.
+	Load1 *float64 `json:"load1,omitempty"`
+	Load5 *float64 `json:"load5,omitempty"`
 	// Pressure is the kernel's level: normal, warn or critical (Activity
 	// Monitor's green, yellow, red), or unknown for a level this build does
 	// not recognise.

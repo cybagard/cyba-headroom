@@ -201,6 +201,42 @@ func TestWorktreeProjectSurvivesWriteAndRead(t *testing.T) {
 	}
 }
 
+// The load averages and core count survive a write and a read; unknown ones
+// are left out of the line, and a line without them still reads (#384).
+func TestLoadSurvivesWriteAndRead(t *testing.T) {
+	w, dir, _ := newTestWriter(t)
+	load1, load5 := 14.25, 0.0
+	s := snapAt(day1)
+	s.Host.CPUs, s.Host.Load1, s.Host.Load5 = 16, &load1, &load5
+	w.write(s)
+	w.write(snapAt(day1.Add(time.Hour)))
+	w.close()
+	b, err := os.ReadFile(filepath.Join(dir, "2026-10-07.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, unknown, _ := strings.Cut(string(b), "\n")
+	if strings.Contains(unknown, "load") || strings.Contains(unknown, "cpus") {
+		t.Errorf("unknown load written: %s", unknown)
+	}
+	var got []*Host
+	if _, err := Read(dir, time.Time{}, day1.AddDate(0, 0, 1), func(s Sample) error {
+		got = append(got, s.Host)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("read %d samples, want 2", len(got))
+	}
+	if h := got[0]; h.CPUs != 16 || h.Load1 == nil || *h.Load1 != 14.25 || h.Load5 == nil || *h.Load5 != 0 {
+		t.Errorf("read back %+v, want 16 cpus, load 14.25 and 0", h)
+	}
+	if h := got[1]; h.CPUs != 0 || h.Load1 != nil || h.Load5 != nil || h.TotalBytes != 64<<30 {
+		t.Errorf("read back %+v, want no cpus and no load, the rest kept", h)
+	}
+}
+
 // A sample with two engines, a Podman VM and an unknown VM survives a write
 // and a read (#229).
 func TestEnginesAndVMsSurviveWriteAndRead(t *testing.T) {

@@ -62,6 +62,16 @@ func xswUsage(total, avail, used uint64) []byte {
 	return b
 }
 
+// loadavg encodes struct loadavg as the darwin kernel returns it.
+func loadavg(one, five, fifteen uint32, scale uint64) []byte {
+	b := make([]byte, 24)
+	binary.LittleEndian.PutUint32(b[0:], one)
+	binary.LittleEndian.PutUint32(b[4:], five)
+	binary.LittleEndian.PutUint32(b[8:], fifteen)
+	binary.LittleEndian.PutUint64(b[16:], scale)
+	return b
+}
+
 // healthyMac is a 64 GB Mac at normal pressure with no swap.
 func healthyMac() *fakeSysctl {
 	return &fakeSysctl{
@@ -86,6 +96,8 @@ func healthyMac() *fakeSysctl {
 			"hw.pagesize":                     le64(16384),
 			// 300 pages held in the compressor, at their full size.
 			"vm.compressor.pages_compressed_incore": le32(300),
+			// Loads 14, 7.5 and 3 at the kernel's scale.
+			"vm.loadavg": loadavg(28672, 15360, 6144, 2048),
 		},
 	}
 }
@@ -427,5 +439,42 @@ func TestCoreCountIsOptional(t *testing.T) {
 	}
 	if h.TotalBytes != 64<<30 || h.FreePercent != 94 || h.UsedBytes == nil {
 		t.Fatalf("rest of the reading lost: %+v", h)
+	}
+}
+
+func TestReportsTheLoadAverage(t *testing.T) {
+	h := collect(t, host.New(healthyMac(), 5*time.Minute, newClock().now))
+	if h.Load1 == nil || *h.Load1 != 14 || h.Load5 == nil || *h.Load5 != 7.5 {
+		t.Fatalf("load = %v %v, want 14 and 7.5", h.Load1, h.Load5)
+	}
+}
+
+func TestZeroLoadIsAValue(t *testing.T) {
+	sys := healthyMac()
+	sys.raw["vm.loadavg"] = loadavg(0, 0, 0, 2048)
+	h := collect(t, host.New(sys, 5*time.Minute, newClock().now))
+	if h.Load1 == nil || *h.Load1 != 0 || h.Load5 == nil || *h.Load5 != 0 {
+		t.Fatalf("load = %v %v, want 0 and 0", h.Load1, h.Load5)
+	}
+}
+
+func TestLoadAverageIsOptional(t *testing.T) {
+	cases := map[string]func(*fakeSysctl){
+		"missing":    func(f *fakeSysctl) { delete(f.raw, "vm.loadavg") },
+		"short":      func(f *fakeSysctl) { f.raw["vm.loadavg"] = f.raw["vm.loadavg"][:20] },
+		"zero scale": func(f *fakeSysctl) { f.raw["vm.loadavg"] = loadavg(28672, 15360, 6144, 0) },
+	}
+	for name, breakIt := range cases {
+		t.Run(name, func(t *testing.T) {
+			sys := healthyMac()
+			breakIt(sys)
+			h := collect(t, host.New(sys, 5*time.Minute, newClock().now))
+			if h.Load1 != nil || h.Load5 != nil {
+				t.Errorf("load = %v %v, want unknown", h.Load1, h.Load5)
+			}
+			if h.TotalBytes != 64<<30 || h.FreePercent != 94 || h.UsedBytes == nil || h.CPUs != 16 || h.Trend.Samples != 1 {
+				t.Fatalf("rest of the reading lost: %+v", h)
+			}
+		})
 	}
 }

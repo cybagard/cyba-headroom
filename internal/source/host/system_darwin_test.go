@@ -4,6 +4,8 @@ package host_test
 
 import (
 	"context"
+	"fmt"
+	"math"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -72,4 +74,36 @@ func TestSystemReadsTheRealKernel(t *testing.T) {
 	if !strings.Contains(sysctlCmd(t, "vm.swapusage"), "total = ") {
 		t.Error("unexpected vm.swapusage format")
 	}
+}
+
+func TestSystemReadsTheRealLoadAverage(t *testing.T) {
+	// sysctl prints "{ 14.02 11.50 7.71 }", with a comma in some locales.
+	printed := func() (load1, load5 float64) {
+		t.Helper()
+		out := strings.ReplaceAll(sysctlCmd(t, "vm.loadavg"), ",", ".")
+		if _, err := fmt.Sscanf(out, "{ %f %f", &load1, &load5); err != nil {
+			t.Fatalf("vm.loadavg = %q: %v", out, err)
+		}
+		return load1, load5
+	}
+	src := host.New(host.System{}, 5*time.Minute, time.Now)
+	// The kernel updates the load every 5 s, so equal readings on both sides
+	// mean it held still in between; try again when it did not.
+	for range 10 {
+		before1, before5 := printed()
+		h := collect(t, src)
+		after1, after5 := printed()
+		if before1 != after1 || before5 != after5 {
+			continue
+		}
+		if h.Load1 == nil || h.Load5 == nil {
+			t.Fatalf("load unknown, sysctl says %v %v", before1, before5)
+		}
+		// sysctl rounds to two decimals.
+		if math.Abs(*h.Load1-before1) > 0.01 || math.Abs(*h.Load5-before5) > 0.01 {
+			t.Errorf("load = %v %v, sysctl says %v %v", *h.Load1, *h.Load5, before1, before5)
+		}
+		return
+	}
+	t.Fatal("the load changed during each of 10 readings")
 }

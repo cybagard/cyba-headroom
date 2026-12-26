@@ -105,6 +105,20 @@ func TestFromSnapshotKeepsModelIdleness(t *testing.T) {
 	}
 }
 
+func TestFromSnapshotKeepsLoadAndCoreCount(t *testing.T) {
+	snap := fullSnapshot()
+	load1, load5 := 14.25, 0.0
+	snap.Host.CPUs, snap.Host.Load1, snap.Host.Load5 = 16, &load1, &load5
+	h := samples.FromSnapshot(snap).Host
+	if h.CPUs != 16 || h.Load1 == nil || *h.Load1 != 14.25 || h.Load5 == nil || *h.Load5 != 0 {
+		t.Fatalf("host = %+v, want 16 cpus, load 14.25 and 0", h)
+	}
+	snap.Host.CPUs, snap.Host.Load1, snap.Host.Load5 = 0, nil, nil
+	if h := samples.FromSnapshot(snap).Host; h.CPUs != 0 || h.Load1 != nil || h.Load5 != nil {
+		t.Fatalf("host = %+v, want no cpus and no load", h)
+	}
+}
+
 func TestFromSnapshotKeepsUngated(t *testing.T) {
 	snap := fullSnapshot()
 	snap.Ungated = []protocol.Ungated{{Key: "container:abc", Name: "testcontainers-ryuk", Kind: "container", Worktree: "w1", Since: t0}}

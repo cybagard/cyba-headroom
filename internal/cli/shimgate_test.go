@@ -117,6 +117,8 @@ func TestMain(m *testing.M) {
 		// Called through a shim link: be the real binary (#395).
 		os.Exit(Run(Env{Args: os.Args, Stdout: os.Stdout, Stderr: os.Stderr, Getenv: os.Getenv}))
 	}
+	// No test reads the real account's files.
+	accountHome = func() string { return "" }
 	code := m.Run()
 	if sshDir != "" {
 		_ = os.RemoveAll(sshDir)

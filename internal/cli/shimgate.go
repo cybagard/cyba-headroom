@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"os/user"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -147,16 +148,17 @@ func gate(e Env, name, bin string, c shim.Call, getenv func(string) string) gate
 	// or CONTAINER_HOST, which the CLI ignores when the call names a
 	// context or connection.
 	engine, remote := "", false
+	env, _ := e.envOf()
+	cliEnv := withAccountHome(lookupIn(env))
 	switch {
 	case c.Kind == "tart", c.Kind == "machine":
 		// A Tart VM or Podman machine runs on this Mac, whatever engine
 		// the call names.
 	case dockerCLI(name):
-		engine = dockerEndpointIn(getenv, c)
+		engine = dockerEndpointIn(getenvOf(cliEnv), c)
 		remote = engine != "" && shim.Remote("docker", engine, getenv)
 	default:
-		env, _ := e.envOf()
-		engine = podmanEndpointIn(lookupIn(env), c)
+		engine = podmanEndpointIn(cliEnv, c)
 		remote = engine != "" && shim.Remote("podman", engine, getenv)
 	}
 	if remote {
@@ -277,7 +279,7 @@ func gate(e Env, name, bin string, c shim.Call, getenv func(string) string) gate
 	}
 	if c.Kind == "tart" {
 		// The VM's own memory, and whether it takes a macOS slot (R6).
-		if macOS, mem, ok := shim.TartVM(c.Target, getenv); ok {
+		if macOS, mem, ok := shim.TartVM(c.Target, accountHome(), getenv); ok {
 			req.MacOS, req.CostBytes = macOS, mem
 		} else {
 			// Unknown: count it as macOS rather than let a third one by.
@@ -349,6 +351,33 @@ func gate(e Env, name, bin string, c shim.Call, getenv func(string) string) gate
 		if sig := h.wait(protocol.WaitPoll); sig != nil {
 			return interrupted(sig)
 		}
+	}
+}
+
+// accountHome is accountHomeDir; tests replace it, to read no real files.
+var accountHome = accountHomeDir
+
+// accountHomeDir is the user's home in the account database, whatever HOME
+// says; "" if it is not there.
+func accountHomeDir() string {
+	u, err := user.LookupId(strconv.Itoa(os.Getuid()))
+	if err != nil {
+		return ""
+	}
+	return u.HomeDir
+}
+
+// withAccountHome is lookupEnv with an empty or unset HOME given as the
+// account's, where docker and podman then look for their own files (#395).
+func withAccountHome(lookupEnv func(string) (string, bool)) func(string) (string, bool) {
+	return func(k string) (string, bool) {
+		v, ok := lookupEnv(k)
+		if k == "HOME" && v == "" {
+			if home := accountHome(); home != "" {
+				return home, true
+			}
+		}
+		return v, ok
 	}
 }
 
@@ -1468,7 +1497,7 @@ func podmanEndpointIn(lookupEnv func(string) (string, bool), c shim.Call) string
 		if !ok {
 			home := getenv("HOME")
 			if home == "" {
-				return "" // podman asks the account database: not known here
+				return "" // gate gives the account's (withAccountHome): not known
 			}
 			dir = filepath.Join(home, ".config")
 		}

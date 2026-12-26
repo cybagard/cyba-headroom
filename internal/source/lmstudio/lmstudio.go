@@ -83,7 +83,7 @@ func (s *Source) Collect(ctx context.Context) (daemon.Reading, error) {
 		l.Models = append(l.Models, m.toProtocol())
 	}
 	// The whole tree under the backend: Electron helpers, model workers and
-	// any engine processes they start, in one footprint run.
+	// any engine processes they start.
 	pids := make([]int, len(tree))
 	for i, p := range tree {
 		pids[i] = p.PID

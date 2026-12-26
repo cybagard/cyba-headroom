@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 
@@ -171,7 +172,42 @@ func tree(root int, unreadableRoot bool) ([]Process, error) {
 	return out, nil
 }
 
-// Footprints returns the summed phys_footprint of pids in one footprint run.
+// PROC_INFO_CALL_PIDRUSAGE and RUSAGE_INFO_V0, from XNU's proc_info.h and
+// resource.h.
+const (
+	procInfoCallPIDRusage = 9
+	rusageInfoV0          = 0
+)
+
+// rusageInfo is XNU's struct rusage_info_v0.
+type rusageInfo struct {
+	UUID          [16]byte
+	UserTime      uint64
+	SystemTime    uint64
+	PkgIdleWkups  uint64
+	IntrWkups     uint64
+	Pageins       uint64
+	WiredSize     uint64
+	ResidentSize  uint64
+	PhysFootprint uint64
+	StartAbstime  uint64
+	ExitAbstime   uint64
+}
+
+// KernelFootprint implements System with the system call behind libproc's
+// proc_pid_rusage (no fork, no cgo). It fails with EPERM for other users'
+// processes.
+func (Host) KernelFootprint(pid int) (uint64, error) {
+	var ri rusageInfo
+	//nolint:staticcheck // SA1019: the libSystem wrapper needs cgo
+	_, _, errno := unix.Syscall6(unix.SYS_PROC_INFO, procInfoCallPIDRusage, uintptr(pid), rusageInfoV0, 0, uintptr(unsafe.Pointer(&ri)), 0)
+	if errno != 0 {
+		return 0, fmt.Errorf("proc_pid_rusage %d: %w", pid, errno)
+	}
+	return ri.PhysFootprint, nil
+}
+
+// Footprints returns the summed phys_footprint of pids (ReadFootprints).
 func (h Host) Footprints(ctx context.Context, pids ...int) (uint64, error) {
 	return ReadFootprints(ctx, h, pids...)
 }

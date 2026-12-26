@@ -56,7 +56,13 @@ func TestHostListsTheRealVMs(t *testing.T) {
 	if len(want) == 0 {
 		t.Skip("no VM running; start Docker or a Tart VM to check classification")
 	}
-	vms, err := vmproc.New(vmproc.Host{}).List(context.Background())
+	finder := vmproc.New(vmproc.Host{})
+	vms, err := finder.List(context.Background())
+	// A listing does not wait for a slow swapped run (#389); a later one has it.
+	for deadline := time.Now().Add(20 * time.Second); err == nil && time.Now().Before(deadline) &&
+		slices.ContainsFunc(vms, func(vm vmproc.VM) bool { return vm.SwappedBytes == nil }); {
+		vms, err = finder.List(context.Background())
+	}
 	if err != nil {
 		t.Fatal(err)
 	}

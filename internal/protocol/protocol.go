@@ -766,4 +766,7 @@ type SourceStatus struct {
 	// Stale means the latest attempt failed and the snapshot holds the last
 	// good reading, if any.
 	Stale bool `json:"stale"`
+	// StaleSince is the first failed tick since the last good reading, or
+	// since the daemon started; zero while the source is not stale.
+	StaleSince time.Time `json:"stale_since,omitzero"`
 }

@@ -940,3 +940,75 @@ func TestREADMEHasTheLoginShellsSection(t *testing.T) {
 		t.Error(`README has no "### Login shells" section, which doctor's hints link`)
 	}
 }
+
+func TestDoctorNamesSourcesInAnOutage(t *testing.T) {
+	now := time.Date(2026, 10, 18, 12, 0, 0, 0, time.UTC)
+	ago := func(d time.Duration) time.Time { return now.Add(-d) }
+	for _, c := range []struct {
+		name string
+		st   protocol.SourceStatus
+		want []string // on the source's line; none: not named
+	}{
+		{"good", protocol.SourceStatus{At: now}, nil},
+		{"stale for 59 s", protocol.SourceStatus{At: ago(64 * time.Second), Stale: true, StaleSince: ago(59 * time.Second), Err: "socket gone"}, nil},
+		{"stale for 1 minute", protocol.SourceStatus{At: ago(65 * time.Second), Stale: true, StaleSince: ago(time.Minute), Err: "socket gone"},
+			[]string{"docker", "stale for 1m0s", "socket gone"}},
+		{"no reading yet, just started", protocol.SourceStatus{Stale: true, StaleSince: ago(3 * time.Second), Err: "socket gone"}, nil},
+		{"no reading yet", protocol.SourceStatus{Stale: true, StaleSince: ago(12 * time.Minute), Err: "previous collection still running"},
+			[]string{"docker", "no reading yet", "12m0s", "still running"}},
+		{"older daemon, short", protocol.SourceStatus{At: ago(59 * time.Second), Stale: true, Err: "socket gone"}, nil},
+		{"older daemon", protocol.SourceStatus{At: ago(2 * time.Minute), Stale: true, Err: "socket gone"},
+			[]string{"docker", "stale for 2m0s", "socket gone"}},
+		{"older daemon, no reading yet", protocol.SourceStatus{Stale: true, Err: "socket gone"}, nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := newDoctorRig(t)
+			r.snap.CollectedAt = now
+			r.snap.Sources = map[string]protocol.SourceStatus{"docker": c.st, "host": {At: now}}
+			code, out := r.run()
+			if code != 0 {
+				t.Errorf("exit %d, want 0: a warning", code)
+			}
+			if c.want == nil {
+				wantMark(t, out, "sources", pass)
+				if strings.Contains(out, "socket gone") {
+					t.Errorf("names the source:\n%s", out)
+				}
+				return
+			}
+			wantMark(t, out, "sources", warn, "docker")
+			if strings.Contains(doctorLine(t, out, "sources"), "host") {
+				t.Errorf("names a good source:\n%s", out)
+			}
+			for l := range strings.Lines(out) {
+				if strings.Contains(l, "docker: ") && strings.Contains(l, c.want[1]) {
+					for _, w := range c.want {
+						if !strings.Contains(l, w) {
+							t.Errorf("no %q in %q", w, l)
+						}
+					}
+					return
+				}
+			}
+			t.Errorf("no line says %q:\n%s", c.want, out)
+		})
+	}
+}
+
+func TestDoctorNamesEverySourceInAnOutage(t *testing.T) {
+	now := time.Date(2026, 10, 18, 12, 0, 0, 0, time.UTC)
+	r := newDoctorRig(t)
+	st := protocol.SourceStatus{At: now.Add(-time.Hour), Stale: true, StaleSince: now.Add(-time.Hour), Err: "gone"}
+	r.snap.CollectedAt = now
+	r.snap.Sources = map[string]protocol.SourceStatus{"vms": st, "docker": st, "host": {At: now}}
+	_, out := r.run()
+	wantMark(t, out, "sources", warn, "docker, vms")
+}
+
+func TestDoctorWithoutADaemonHasNoSourcesLine(t *testing.T) {
+	r := newDoctorRig(t)
+	r.snap, r.statusErr = nil, errors.New("connection refused")
+	if _, out := r.run(); strings.Contains(out, " sources ") {
+		t.Errorf("a sources line without a snapshot:\n%s", out)
+	}
+}

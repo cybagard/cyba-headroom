@@ -74,7 +74,7 @@ func (s *Source) Collect(ctx context.Context) (daemon.Reading, error) {
 	}
 	o.Installed, o.Running = true, true
 
-	// The footprint run and the API read are independent: run them side by
+	// The footprint and API reads are independent: run them side by
 	// side, so together they fit the source timeout. Without the model list
 	// the footprint still counts: the budget reserves it, so a server on a
 	// port headroom was not told about is not free.

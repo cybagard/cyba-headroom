@@ -16,6 +16,9 @@ var errUnsupported = fmt.Errorf("vmproc is macOS-only, not %s", runtime.GOOS)
 // VMPIDs implements System.
 func (Host) VMPIDs() ([]int, error) { return nil, errUnsupported }
 
+// KernelFootprint implements System.
+func (Host) KernelFootprint(int) (uint64, error) { return 0, errUnsupported }
+
 // Run implements System.
 func (Host) Run(context.Context, string, ...string) ([]byte, error) { return nil, errUnsupported }
 

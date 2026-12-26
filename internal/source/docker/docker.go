@@ -35,8 +35,9 @@ const statsWorkers = 8
 // Source is the Docker source: every engine that speaks the Docker API on
 // a Unix socket (#227).
 type Source struct {
-	// socket is the engine Inspect, Clock and Events ask, through one:
-	// New's. They may run concurrently with each other and with Collect.
+	// socket is the engine Inspect, LeaseStates, Clock and Events ask,
+	// through one: New's. They may run concurrently with each other and
+	// with Collect.
 	socket     string
 	one        *http.Client
 	candidates func(context.Context) []Candidate
@@ -585,6 +586,28 @@ func (s *Source) Inspect(ctx context.Context, ref string) (string, map[string]st
 		return "", nil, false, err
 	}
 	return c.ID, c.Config.Labels, c.State.Running, nil
+}
+
+// LeaseStates are the states (created, running, exited, ...) of the
+// containers labelled with lease (protocol.LeaseLabel): none when the
+// engine has none (#397).
+func (s *Source) LeaseStates(ctx context.Context, lease string) ([]string, error) {
+	if s.socket == "" {
+		return nil, errors.New("docker: socket unknown")
+	}
+	filters, err := json.Marshal(map[string][]string{"label": {protocol.LeaseLabel + "=" + lease}})
+	if err != nil {
+		return nil, err
+	}
+	var list []struct{ State string }
+	if err := get(ctx, s.one, "/containers/json?"+url.Values{"all": {"1"}, "filters": {string(filters)}}.Encode(), &list); err != nil {
+		return nil, err
+	}
+	var states []string
+	for _, c := range list {
+		states = append(states, c.State)
+	}
+	return states, nil
 }
 
 // Clock is the time on the Docker VM's clock, in Unix nanoseconds: /info's

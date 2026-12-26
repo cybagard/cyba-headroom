@@ -16,8 +16,10 @@
 // have not used yet, so a container that starts small does not hand its
 // reservation back at once. A lease ends when its resources use the full
 // cost, when they are gone, or at its timeout; one that never saw its
-// resource is logged as expired. A lease with no key (entry.hasKey) never
-// binds, the book keeping nothing a new resource could match: a worktree's
+// resource is logged as expired. A docker run's or create's also ends once
+// its CLI exited and the engine shows it started nothing (Book.Due, #397).
+// A lease with no key (entry.hasKey) never binds, the book keeping nothing
+// a new resource could match: a worktree's
 // holds its cost to its timeout. A headroom check sends no key, nor does
 // the shim for a call whose resource it cannot name: for example a compose
 // call with no project (a file on stdin the shim cannot name and whose dir
@@ -75,7 +77,7 @@ type Book struct {
 	mu     sync.Mutex
 	open   []*entry // oldest first
 	nextID int
-	// alive reports whether a process runs (a tart lease's tart run).
+	// alive reports whether a process runs (entry.pid).
 	alive func(pid int) bool
 	// explain finds a worktree's agents that run the tools without the
 	// shims, to name the cause of an ungated warning (#297); nil: none.
@@ -129,8 +131,8 @@ type Book struct {
 	dockerDown bool
 	dockerUp   time.Time
 	// lapsed are leases that expired before their resource appeared (a
-	// slow image pull), kept for another timeout: a resource they name is
-	// their call's, so not ungated, though they no longer reserve. A
+	// slow image pull), or whose call started nothing (Settle), kept for
+	// another timeout: a resource they name is their call's, so not ungated, though they no longer reserve. A
 	// worktree's compose lease, or one with a dir, vouches for every
 	// service of its stack until a timeout after it lapsed; any other is
 	// spent on its first match, until Observe drops it (lapsedFor). A
@@ -219,8 +221,13 @@ type entry struct {
 	// macOS is set for a macOS VM: until its VM runs, it holds a slot (R6).
 	macOS bool
 	// pid is the tart run process, for a tart lease: if it exits before its
-	// VM appears, the run failed.
+	// VM appears, the run failed. For a run's or create's it is the docker
+	// CLI: once it exits, the engine says whether it started anything (Due).
 	pid int
+	// onEngine is set for a call on the Docker engine the daemon reads
+	// (policy.Request.OnEngine), and kept once that engine showed what the
+	// exited call made (Settle).
+	onEngine, kept bool
 	// guessed is set for a compose lease whose project the shim guessed
 	// (policy.Request.Guessed, #84). The guess may name another stack, so
 	// it stays a guess for the life of the lease: it binds only a container
@@ -757,7 +764,7 @@ func (b *Book) check(r policy.Request, current *protocol.Snapshot, c policy.Conf
 			ID: fmt.Sprintf("lease-%s-%d", b.run, b.nextID), Worktree: r.Worktree, Kind: r.Kind, Command: Summary(r.Command),
 			Created: now, Expires: now.Add(b.timeout),
 		},
-		cost: d.CostBytes, bound: map[string]bool{}, adopted: map[string]bool{}, dead: map[string]deaths{}, macOS: r.MacOS, pid: r.PID,
+		cost: d.CostBytes, bound: map[string]bool{}, adopted: map[string]bool{}, dead: map[string]deaths{}, macOS: r.MacOS, pid: r.PID, onEngine: r.OnEngine,
 		labelled: r.Labelled, name: r.Name, target: r.Target, guessed: r.Kind == "compose" && r.Guessed,
 		create: r.Op == "create",
 	}
@@ -1684,6 +1691,54 @@ func (b *Book) ContainerEventAt(at time.Time, action, id, name string, labels ma
 	}
 }
 
+// Due are the IDs of the open leases whose container the engine must be
+// asked for (#397): a labelled Docker run's or create's on the engine the
+// daemon reads, that has bound nothing and whose process has exited. Its
+// call may have been refused, which nothing reports. Settle takes the
+// answer.
+func (b *Book) Due() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var ids []string
+	for _, e := range b.open {
+		if e.unsettled() && !b.alive(e.pid) {
+			ids = append(ids, e.ID)
+		}
+	}
+	return ids
+}
+
+// unsettled reports whether e is Due once its process has exited.
+func (e *entry) unsettled() bool {
+	return e.Kind == "container" && e.labelled && e.onEngine && e.pid > 0 && !e.kept && len(e.bound) == 0
+}
+
+// Settle takes the engine's answer for lease id, once its process has
+// exited: the states of the containers labelled with it, none if there is
+// none (#397). A create's in any state may start later, and a run's that
+// runs is yet to bind: the lease is kept, and not Due again. Else nothing
+// will start, so it lapses: it reserves nothing, and still vouches for a
+// container that comes after all. One that bound, ended or was kept since
+// Due is left alone.
+func (b *Book) Settle(id string, states []string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	i := slices.IndexFunc(b.open, func(e *entry) bool { return e.ID == id && e.unsettled() })
+	if i < 0 {
+		return
+	}
+	e := b.open[i]
+	if slices.ContainsFunc(states, func(state string) bool {
+		return e.create || state == "running" || state == "paused" || state == "restarting"
+	}) {
+		e.kept = true
+		return
+	}
+	b.log.Debug("lease ended: its call exited and started nothing that runs", "lease", e.ID, "worktree", e.Worktree, "command", e.Command, "states", states)
+	b.open = slices.Delete(b.open, i, i+1)
+	b.lapsed = append(b.lapsed, e)
+}
+
 // expire drops leases past their timeout: quietly if they bound their
 // resource, logged if it never appeared (R10). It drops tickets not asked
 // with for ticketTTL (#72).
@@ -2187,8 +2242,8 @@ func (e *entry) key(r resource, based bool) bool {
 
 // hasKey reports whether e has anything a resource could match.
 func (e *entry) hasKey() bool {
-	return e.labelled || len(e.containerIDs) > 0 || e.name != "" || e.target != "" || e.project != "" || e.unnamed || e.pid > 0 ||
-		len(e.pods) > 0
+	return e.labelled || len(e.containerIDs) > 0 || e.name != "" || e.target != "" || e.project != "" || e.unnamed ||
+		e.Kind == "tart" && e.pid > 0 || len(e.pods) > 0
 }
 
 // inPods reports whether container r is in one of e's pods (podIs).

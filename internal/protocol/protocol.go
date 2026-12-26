@@ -57,7 +57,9 @@ type CheckRequest struct {
 	// macOS rather than let a third macOS VM by.
 	VMUnknown bool `json:"vm_unknown,omitempty"`
 	// PID is the calling process, for tart run: it becomes tart, so its exit
-	// before its VM appears means the run failed (#29).
+	// before its VM appears means the run failed (#29). For a run or create
+	// it becomes the CLI: once it exits, the daemon asks Docker whether the
+	// call started anything (#397).
 	PID int `json:"pid,omitempty"`
 	// RealCwd is Cwd with symlinks resolved, when that differs: a worktree
 	// may be known by either spelling.

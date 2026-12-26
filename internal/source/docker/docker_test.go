@@ -827,3 +827,31 @@ func TestInspectTrustsOnlyDockersNotFound(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+// The containers labelled with a lease are asked for by that label, in any
+// state; none is an answer, and no answer an error (#397).
+func TestLeaseStatesAsksByLabel(t *testing.T) {
+	path := func(lease string) string {
+		return "/containers/json?all=1&filters=" + url.QueryEscape(`{"label":["dev.headroom.lease=`+lease+`"]}`)
+	}
+	sock, _ := engine(t, map[string]string{
+		path("lease-1-1"): `[{"Id":"a","State":"created","Status":"Created"}]`,
+		path("lease-1-2"): `[]`,
+	})
+	s := docker.New(sock, nil)
+	if got, err := s.LeaseStates(context.Background(), "lease-1-1"); err != nil || !slices.Equal(got, []string{"created"}) {
+		t.Errorf("created: %q, %v", got, err)
+	}
+	if got, err := s.LeaseStates(context.Background(), "lease-1-2"); err != nil || len(got) != 0 {
+		t.Errorf("none: %q, %v", got, err)
+	}
+	if _, err := s.LeaseStates(context.Background(), "lease-1-3"); err == nil {
+		t.Error("the engine failed: want an error")
+	}
+	if _, err := docker.New(filepath.Join(shortDir(t), "none.sock"), nil).LeaseStates(context.Background(), "lease-1-1"); err == nil {
+		t.Error("no engine: want an error")
+	}
+	if _, err := docker.New("", nil).LeaseStates(context.Background(), "lease-1-1"); err == nil {
+		t.Error("no socket: want an error")
+	}
+}

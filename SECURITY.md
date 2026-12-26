@@ -13,6 +13,7 @@ headroom reads the `/api/ps` endpoint of Ollama only while an `ollama serve` pro
 The daemon writes the sample files with mode 0600. The samples hold these data:
 
 - memory figures;
+- the load average and the core count of the Mac;
 - the name and path of each worktree;
 - the state of each agent in a worktree;
 - container names and images;

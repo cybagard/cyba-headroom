@@ -113,6 +113,7 @@ func (s *Source) Collect(context.Context) (daemon.Reading, error) {
 	if n, err := s.sys.Uint32("hw.logicalcpu"); err == nil {
 		h.CPUs = int(n)
 	}
+	s.load(&h)
 	s.memory(&h)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -197,6 +198,24 @@ func (s *Source) freeSlope() float64 {
 		return 0
 	}
 	return sxy / sxx
+}
+
+// load fills the load averages from darwin's struct loadavg: u32 1-, 5- and
+// 15-minute values, 4 bytes of padding, then the scale they are multiplied by
+// as a 64-bit long (24 bytes, little endian). They are optional: nil if the
+// value is missing, short or has no scale, so the rest of the reading stands.
+func (s *Source) load(h *protocol.Host) {
+	b, err := s.sys.Raw("vm.loadavg")
+	if err != nil || len(b) < 24 {
+		return
+	}
+	scale := float64(binary.LittleEndian.Uint64(b[16:]))
+	if scale == 0 {
+		return
+	}
+	load1 := float64(binary.LittleEndian.Uint32(b[0:])) / scale
+	load5 := float64(binary.LittleEndian.Uint32(b[4:])) / scale
+	h.Load1, h.Load5 = &load1, &load5
 }
 
 // memory fills Activity Monitor's "Memory Used" (app memory, that is

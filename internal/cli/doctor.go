@@ -4,9 +4,11 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -96,6 +98,9 @@ func doctor(e Env) []finding {
 	snap, serr := h.status(cfg)
 	out = append(out, daemonFinding(e.Getenv("HOME"), self, cfg.Socket, serr,
 		func() (int, error) { return h.ping(cfg) }, h.agentPID))
+	if snap != nil {
+		out = append(out, sourcesFinding(snap))
+	}
 
 	out = append(out, identityFinding(e.Getenv, h, snap))
 	out = append(out, agentsFinding(snap, cfg.ShimDir, h.unshimmed))
@@ -163,6 +168,33 @@ func daemonFinding(home, self, socket string, err error, ping func() (int, error
 		}
 	}
 	return finding{mark: pass, name: "daemon", detail: fmt.Sprintf("running at %s, %s", socket, manager)}
+}
+
+// sourcesFinding names each source that has been stale for OutageMin or more
+// (#389): what it reads is out of date, or was never read.
+func sourcesFinding(snap *protocol.Snapshot) finding {
+	var names, more []string
+	for _, n := range slices.Sorted(maps.Keys(snap.Sources)) {
+		st := snap.Sources[n]
+		since := st.StaleSince
+		if since.IsZero() {
+			since = st.At // an older daemon's snapshot has no StaleSince
+		}
+		stale := snap.CollectedAt.Sub(since)
+		if !st.Stale || since.IsZero() || stale < daemon.OutageMin {
+			continue
+		}
+		never := ""
+		if st.At.IsZero() {
+			never = "no reading yet, "
+		}
+		names = append(names, n)
+		more = append(more, fmt.Sprintf("%s: %sstale for %s: %s", n, never, stale.Round(time.Second), strings.Join(strings.Fields(st.Err), " ")))
+	}
+	if len(names) == 0 {
+		return finding{mark: pass, name: "sources", detail: "none has been stale for a minute or more"}
+	}
+	return finding{mark: warn, name: "sources", detail: "no good reading for a minute or more: " + strings.Join(names, ", "), more: more}
 }
 
 // brewStopped reports whether headroom is Homebrew's with its service

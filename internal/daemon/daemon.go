@@ -32,12 +32,23 @@ type Reading interface {
 // errStillRunning marks a source whose previous Collect has not returned.
 var errStillRunning = errors.New("previous collection still running")
 
+const (
+	// OutageMin is how long a source is stale before its recovery is logged and
+	// doctor names it.
+	OutageMin = time.Minute
+	// outageRepeat is how often a source that stays stale is logged again.
+	outageRepeat = 10 * time.Minute
+)
+
 type sourceState struct {
 	src  Source
 	busy atomic.Bool
-	// last and status are only touched by Tick, which is serialised.
+	// last, status and repeated are only touched by Tick, which is serialised.
 	last   Reading
 	status protocol.SourceStatus
+	// repeated is when the outage was last logged again, at first when it
+	// began.
+	repeated time.Time
 }
 
 // Daemon holds the sources and the latest published snapshot.
@@ -195,8 +206,14 @@ func (d *Daemon) Tick(ctx context.Context) {
 	}
 
 	next := &protocol.Snapshot{Sources: make(map[string]protocol.SourceStatus, len(d.sources))}
+	now := d.now()
 	for i, s := range d.sources {
 		res := results[i]
+		failed := pending[i] == nil || res.err != nil
+		if failed && !s.status.Stale {
+			s.status.StaleSince, s.repeated = now, now
+		}
+		repeat := failed && wallSince(now, s.repeated) >= outageRepeat
 		switch {
 		case pending[i] == nil:
 			// Keep Took from the call still running, so slowness stays visible.
@@ -205,15 +222,27 @@ func (d *Daemon) Tick(ctx context.Context) {
 			d.log.Debug("source skipped", "source", s.src.Name(), "err", errStillRunning)
 		case res.err != nil:
 			// Warn when a source starts failing or its error changes, not every tick.
-			if !s.status.Stale || s.status.Err != res.err.Error() {
+			if !repeat && (!s.status.Stale || s.status.Err != res.err.Error()) {
 				d.log.Warn("source failed", "source", s.src.Name(), "err", res.err, "took", res.took)
 			}
 			s.status.Took = res.took
 			s.status.Err = res.err.Error()
 			s.status.Stale = true
 		default:
+			if stale := wallSince(now, s.status.StaleSince); s.status.Stale && stale >= OutageMin {
+				d.log.Info("source recovered", "source", s.src.Name(), "stale_for", stale.Round(time.Second))
+			}
 			s.last = res.r
-			s.status = protocol.SourceStatus{At: d.now(), Took: res.took, Began: start}
+			s.status = protocol.SourceStatus{At: now, Took: res.took, Began: start}
+		}
+		if repeat {
+			s.repeated = now
+			lastGood := "never"
+			if !s.status.At.IsZero() {
+				lastGood = wallSince(now, s.status.At).Round(time.Second).String()
+			}
+			d.log.Warn("source still stale", "source", s.src.Name(), "since_last_good", lastGood,
+				"stale_for", wallSince(now, s.status.StaleSince).Round(time.Second), "err", s.status.Err)
 		}
 		if s.last != nil {
 			s.last.Apply(next)
@@ -233,6 +262,10 @@ func (d *Daemon) Tick(ctx context.Context) {
 		d.publish(next)
 	}
 }
+
+// wallSince is how long before now t was by the wall clock: the monotonic
+// clock stops while the Mac sleeps.
+func wallSince(now, t time.Time) time.Duration { return now.Round(0).Sub(t.Round(0)) }
 
 // safeDerive runs derive on a copy of s and returns the copy, or s itself if
 // derive panicked: then the snapshot is published with the sources' readings

@@ -170,7 +170,7 @@ func daemonFinding(home, self, socket string, err error, ping func() (int, error
 	return finding{mark: pass, name: "daemon", detail: fmt.Sprintf("running at %s, %s", socket, manager)}
 }
 
-// sourcesFinding names each source that has been stale for OutageMin or more
+// sourcesFinding names each source that has been stale for OutageAfter or more
 // (#389): what it reads is out of date, or was never read.
 func sourcesFinding(snap *protocol.Snapshot) finding {
 	var names, more []string
@@ -181,7 +181,7 @@ func sourcesFinding(snap *protocol.Snapshot) finding {
 			since = st.At // an older daemon's snapshot has no StaleSince
 		}
 		stale := snap.CollectedAt.Sub(since)
-		if !st.Stale || since.IsZero() || stale < daemon.OutageMin {
+		if !st.Stale || since.IsZero() || stale < daemon.OutageAfter {
 			continue
 		}
 		never := ""

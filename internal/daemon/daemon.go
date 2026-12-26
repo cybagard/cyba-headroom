@@ -33,9 +33,9 @@ type Reading interface {
 var errStillRunning = errors.New("previous collection still running")
 
 const (
-	// OutageMin is how long a source is stale before its recovery is logged and
+	// OutageAfter is how long a source is stale before its recovery is logged and
 	// doctor names it.
-	OutageMin = time.Minute
+	OutageAfter = time.Minute
 	// outageRepeat is how often a source that stays stale is logged again.
 	outageRepeat = 10 * time.Minute
 )
@@ -229,7 +229,7 @@ func (d *Daemon) Tick(ctx context.Context) {
 			s.status.Err = res.err.Error()
 			s.status.Stale = true
 		default:
-			if stale := wallSince(now, s.status.StaleSince); s.status.Stale && stale >= OutageMin {
+			if stale := wallSince(now, s.status.StaleSince); s.status.Stale && stale >= OutageAfter {
 				d.log.Info("source recovered", "source", s.src.Name(), "stale_for", stale.Round(time.Second))
 			}
 			s.last = res.r

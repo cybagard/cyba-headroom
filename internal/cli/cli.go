@@ -443,7 +443,7 @@ const shimSelvesVar = "HEADROOM_SHIM_SELVES"
 func runShim(e Env, name string) int {
 	// One source for the shim's view of the environment and the child's.
 	env, getenv := e.envOf()
-	self, err := os.Executable()
+	self, err := e.withDefaults().executable()
 	if err == nil {
 		_, err = os.Stat(self)
 	}

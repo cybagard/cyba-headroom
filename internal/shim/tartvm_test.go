@@ -52,12 +52,12 @@ func TestTartVM(t *testing.T) {
 		{"..", false, 0, false},
 		{"", false, 0, false},
 	} {
-		macOS, mem, ok := TartVM(c.name, getenv)
+		macOS, mem, ok := TartVM(c.name, "/none", getenv)
 		if macOS != c.macOS || mem != c.mem || ok != c.ok {
 			t.Errorf("TartVM(%q) = %v, %d, %v; want %v, %d, %v", c.name, macOS, mem, ok, c.macOS, c.mem, c.ok)
 		}
 	}
-	if _, _, ok := TartVM("mac-ci", func(k string) string { return map[string]string{"TART_HOME": "rel"}[k] }); ok {
+	if _, _, ok := TartVM("mac-ci", "", func(k string) string { return map[string]string{"TART_HOME": "rel"}[k] }); ok {
 		t.Error("a relative TART_HOME was read")
 	}
 	// Without TART_HOME, ~/.tart.
@@ -67,7 +67,12 @@ func TestTartVM(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(home, ".tart", "vms", "v", "config.json"), []byte(`{"os":"darwin","memorySize":1073741824}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if macOS, mem, ok := TartVM("v", func(k string) string { return map[string]string{"HOME": home}[k] }); !macOS || mem != 1<<30 || !ok {
-		t.Errorf("under HOME: %v %d %v", macOS, mem, ok)
+	for _, c := range []struct{ name, account, env string }{
+		{"the account's home over HOME", home, "/none"},
+		{"HOME, the account's unknown", "", home},
+	} {
+		if macOS, mem, ok := TartVM("v", c.account, func(k string) string { return map[string]string{"HOME": c.env}[k] }); !macOS || mem != 1<<30 || !ok {
+			t.Errorf("%s: %v %d %v", c.name, macOS, mem, ok)
+		}
 	}
 }

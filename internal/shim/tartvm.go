@@ -11,12 +11,17 @@ import (
 // takes one of the two macOS VM slots, and its memory. One small file read,
 // no tart exec. name is a local VM (TART_HOME/vms/<name>) or a cached OCI
 // image (TART_HOME/cache/OCIs/<repo>/<tag or digest>), which tart runs too.
+// Without TART_HOME it is .tart in accountHome, the account's home, which
+// tart uses whatever HOME says (measured, #395); in HOME's if that is "".
 // ok is false for a name that cannot be one of those, or a VM with no
 // readable config.
-func TartVM(name string, getenv func(string) string) (macOS bool, memoryBytes uint64, ok bool) {
+func TartVM(name, accountHome string, getenv func(string) string) (macOS bool, memoryBytes uint64, ok bool) {
 	home := getenv("TART_HOME")
 	if home == "" {
-		h := getenv("HOME")
+		h := accountHome
+		if h == "" {
+			h = getenv("HOME")
+		}
 		if h == "" {
 			return false, 0, false
 		}

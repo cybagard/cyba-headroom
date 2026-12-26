@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"os/user"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -147,27 +148,28 @@ func gate(e Env, name, bin string, c shim.Call, getenv func(string) string) gate
 	// or CONTAINER_HOST, which the CLI ignores when the call names a
 	// context or connection.
 	engine, remote := "", false
+	env, _ := e.envOf()
+	cliEnv := withAccountHome(lookupIn(env))
 	switch {
 	case c.Kind == "tart", c.Kind == "machine":
 		// A Tart VM or Podman machine runs on this Mac, whatever engine
 		// the call names.
 	case dockerCLI(name):
-		engine = dockerEndpointIn(getenv, c)
+		engine = dockerEndpointIn(getenvOf(cliEnv), c)
 		remote = engine != "" && shim.Remote("docker", engine, getenv)
 	default:
-		env, _ := e.envOf()
-		engine = podmanEndpointIn(lookupIn(env), c)
+		engine = podmanEndpointIn(cliEnv, c)
 		remote = engine != "" && shim.Remote("podman", engine, getenv)
 	}
 	if remote {
 		return gated{proceed: true}
 	}
-	cfg, err := config.Load(getenv)
+	h := e.withDefaults()
+	cfg, err := config.Load(h.shimConfigEnv(getenv))
 	if err != nil {
 		notGated(e, "config: "+oneLine(err), c.Command)
 		return gated{proceed: true}
 	}
-	h := e.withDefaults()
 	if c.Guessed {
 		// What it starts is a guess: which machine, pods or container, not
 		// the default's to size or key (R7, #230 plan amendment 4, #241).
@@ -277,7 +279,7 @@ func gate(e Env, name, bin string, c shim.Call, getenv func(string) string) gate
 	}
 	if c.Kind == "tart" {
 		// The VM's own memory, and whether it takes a macOS slot (R6).
-		if macOS, mem, ok := shim.TartVM(c.Target, getenv); ok {
+		if macOS, mem, ok := shim.TartVM(c.Target, accountHome(), getenv); ok {
 			req.MacOS, req.CostBytes = macOS, mem
 		} else {
 			// Unknown: count it as macOS rather than let a third one by.
@@ -350,6 +352,63 @@ func gate(e Env, name, bin string, c shim.Call, getenv func(string) string) gate
 			return interrupted(sig)
 		}
 	}
+}
+
+// accountHome is accountHomeDir; tests replace it, to read no real files.
+var accountHome = accountHomeDir
+
+// accountHomeDir is the user's home in the account database, whatever HOME
+// says; "" if it is not there.
+func accountHomeDir() string {
+	u, err := user.LookupId(strconv.Itoa(os.Getuid()))
+	if err != nil {
+		return ""
+	}
+	return u.HomeDir
+}
+
+// withAccountHome is lookupEnv with an empty or unset HOME given as the
+// account's, where docker and podman then look for their own files (#395).
+func withAccountHome(lookupEnv func(string) (string, bool)) func(string) (string, bool) {
+	return func(k string) (string, bool) {
+		v, ok := lookupEnv(k)
+		if k == "HOME" && v == "" {
+			if home := accountHome(); home != "" {
+				return home, true
+			}
+		}
+		return v, ok
+	}
+}
+
+// shimConfigEnv is getenv for loading a shim call's config: with no
+// HEADROOM_CONFIG_DIR, a shim in an install's default shim dir,
+// <X>/headroom/shims, names <X>/headroom, so a call whose XDG_CONFIG_HOME or
+// HOME is changed or unset still reaches that install's daemon (#395). A
+// custom shim_dir may end the same: only a dir that holds d.sock or
+// config.toml counts.
+func (e Env) shimConfigEnv(getenv func(string) string) func(string) string {
+	self, err := e.executable()
+	if err != nil || getenv("HEADROOM_CONFIG_DIR") != "" {
+		return getenv
+	}
+	shims := filepath.Dir(filepath.Clean(self))
+	dir := filepath.Dir(shims)
+	def := config.Defaults(dir)
+	if shims != def.ShimDir || filepath.Base(dir) != "headroom" {
+		return getenv
+	}
+	for _, f := range []string{def.Socket, filepath.Join(dir, config.FileName)} {
+		if _, err := e.stat(f); err == nil {
+			return func(k string) string {
+				if k == "HEADROOM_CONFIG_DIR" {
+					return dir
+				}
+				return getenv(k)
+			}
+		}
+	}
+	return getenv
 }
 
 // podmanMachineMemory is the memory podman machine init gives a machine
@@ -1438,7 +1497,7 @@ func podmanEndpointIn(lookupEnv func(string) (string, bool), c shim.Call) string
 		if !ok {
 			home := getenv("HOME")
 			if home == "" {
-				return "" // podman asks the account database: not known here
+				return "" // gate gives the account's (withAccountHome): not known
 			}
 			dir = filepath.Join(home, ".config")
 		}

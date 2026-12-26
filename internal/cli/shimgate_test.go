@@ -61,6 +61,9 @@ type shimRig struct {
 	pings int
 	// parentSelf stands in for shim.ParentSelf when set.
 	parentSelf string
+	// executable stands in for os.Executable when set.
+	executable func() (string, error)
+	askedDir   string // the config dir of the last ask
 }
 
 func newShimRig(t testing.TB) *shimRig {
@@ -110,6 +113,12 @@ var warmSSH = sync.OnceValues(func() (string, error) {
 var sshDir string
 
 func TestMain(m *testing.M) {
+	if ShimNames[filepath.Base(os.Args[0])] {
+		// Called through a shim link: be the real binary (#395).
+		os.Exit(Run(Env{Args: os.Args, Stdout: os.Stdout, Stderr: os.Stderr, Getenv: os.Getenv}))
+	}
+	// No test reads the real account's files.
+	accountHome = func() string { return "" }
 	code := m.Run()
 	if sshDir != "" {
 		_ = os.RemoveAll(sshDir)
@@ -135,14 +144,15 @@ func (r *shimRig) run(argv ...string) (code int, stderr string) {
 			r.released = append(r.released, id)
 			return nil
 		},
-		ask: func(_ config.Config, req protocol.CheckRequest) (*protocol.Decision, error) {
+		ask: func(cfg config.Config, req protocol.CheckRequest) (*protocol.Decision, error) {
 			mu.Lock()
 			defer mu.Unlock()
-			r.asked = append(r.asked, req)
+			r.asked, r.askedDir = append(r.asked, req), cfg.Dir
 			return r.ask(req)
 		},
 		ancestors:  func() []int { return []int{4321, 1} },
 		parentSelf: parentSelf,
+		executable: r.executable,
 		getwd:      r.getwd,
 		now:        func() time.Time { return r.now },
 		wait: func(d time.Duration) os.Signal {

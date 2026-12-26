@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -30,11 +31,45 @@ type fakeSystem struct {
 	calls   map[string]int
 	// toolBroken makes a missing file a tool failure rather than an exit.
 	toolBroken bool
+	// kernel is each PID's phys_footprint, footprint.txt's when absent;
+	// kernelErr is why the call fails, and ESRCH removes the process.
+	kernel    map[int]uint64
+	kernelErr map[int]error
+	// swapped, when set, answers footprint --swapped.
+	swapped func(ctx context.Context, pid string) ([]byte, error)
+
+	mu sync.Mutex // guards pids and calls: the swapped runs are concurrent
 }
 
-func (f *fakeSystem) VMPIDs() ([]int, error) { return f.pids, nil }
+func (f *fakeSystem) VMPIDs() ([]int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.pids), nil
+}
 
-func (f *fakeSystem) Run(_ context.Context, name string, args ...string) ([]byte, error) {
+func (f *fakeSystem) KernelFootprint(pid int) (uint64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.kernelErr[pid]; err != nil {
+		if errors.Is(err, syscall.ESRCH) {
+			f.pids = slices.DeleteFunc(f.pids, func(p int) bool { return p == pid })
+		}
+		return 0, err
+	}
+	if n, ok := f.kernel[pid]; ok {
+		return n, nil
+	}
+	return 1709280520, nil
+}
+
+// called is how many times key ran.
+func (f *fakeSystem) called(key string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls[key]
+}
+
+func (f *fakeSystem) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
 	var pid string
 	for i, a := range args {
 		if a == "-p" && i+1 < len(args) {
@@ -42,7 +77,14 @@ func (f *fakeSystem) Run(_ context.Context, name string, args ...string) ([]byte
 		}
 	}
 	key := path.Base(name) + " " + pid
+	f.mu.Lock()
 	f.calls[key]++
+	f.mu.Unlock()
+	if f.swapped != nil && slices.Contains(args, "--swapped") {
+		return f.swapped(ctx, pid)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if out, ok := f.outputs[key]; ok {
 		return out, nil
 	}
@@ -121,7 +163,7 @@ func TestReclassifiesAReusedPID(t *testing.T) {
 
 func TestSkipsProcessThatExitsWhileRead(t *testing.T) {
 	sys := newFake()
-	delete(sys.files, "footprint 5678")
+	sys.kernelErr = map[int]error{5678: syscall.ESRCH}
 	got, err := vmproc.New(sys).List(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -148,6 +190,7 @@ func TestUnrecognisedVMIsUnknown(t *testing.T) {
 func TestFootprintFailureForLiveVMIsAnError(t *testing.T) {
 	sys := newFake()
 	sys.toolBroken = true
+	sys.kernelErr = map[int]error{1234: syscall.EPERM}
 	delete(sys.files, "footprint 1234")
 	// Dropping the VM would report Docker's VM as not running while it holds GBs.
 	if _, err := vmproc.New(sys).List(context.Background()); err == nil {
@@ -712,6 +755,7 @@ func fmtFootprints(m map[int]vmproc.Footprint) string {
 func TestListReadsEachVMsSwappedShare(t *testing.T) {
 	sys := newFake()
 	sys.files["footprint 1234"] = "footprint-swapped.txt"
+	sys.kernel = map[int]uint64{1234: 22627058136}
 	got, err := vmproc.New(sys).List(context.Background())
 	if err != nil {
 		t.Fatal(err)

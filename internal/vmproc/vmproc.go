@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode"
 )
@@ -51,7 +52,7 @@ type VM struct {
 	// Monitor shows it.
 	FootprintBytes uint64
 	// SwappedBytes is the part of the footprint macOS has compressed, at full
-	// size; nil when footprint(1) did not report it.
+	// size; nil when footprint(1) has not reported it for swappedMaxAge.
 	SwappedBytes *uint64
 	// CPUPercent is CPU use since the previous List, 100 = one core, as ps
 	// and docker stats count; nil on a process's first List or when its CPU
@@ -76,6 +77,9 @@ type Process struct {
 type System interface {
 	// VMPIDs lists the PIDs of Virtualization.framework VM processes.
 	VMPIDs() ([]int, error)
+	// KernelFootprint returns a process's phys_footprint from the kernel, or
+	// ESRCH once the process has exited.
+	KernelFootprint(pid int) (uint64, error)
 	// Run runs a command and returns its standard output.
 	Run(ctx context.Context, name string, args ...string) ([]byte, error)
 }
@@ -84,6 +88,15 @@ const (
 	lsofPath      = "/usr/sbin/lsof"
 	footprintPath = "/usr/bin/footprint"
 	psPath        = "/bin/ps"
+)
+
+const (
+	// swappedWait is how long a listing waits for the swapped shares, for all
+	// VMs together.
+	swappedWait = time.Second
+	// swappedMaxAge is how old a swapped share may be, and so how long its
+	// run may take.
+	swappedMaxAge = time.Minute
 )
 
 // Finder lists VMs. A process's kind never changes, so it is classified once
@@ -101,6 +114,8 @@ type Finder struct {
 	known map[int]identity
 	// cpu is each process's previous CPU reading.
 	cpu map[int]cpuReading
+	// swapped is each VM's swapped share.
+	swapped map[int]*swappedShare
 	// scan is the Tart location scan in progress; nil when none is.
 	scan *tartScan
 }
@@ -117,6 +132,16 @@ type cpuReading struct {
 	cpu float64
 }
 
+// swappedShare is a VM's last swapped share, and the footprint run in
+// flight for the next one. Finder.mu guards it.
+type swappedShare struct {
+	// at is when the run that read bytes began.
+	at    time.Time
+	bytes *uint64
+	// done is closed when the run in flight ends; nil when none is.
+	done chan struct{}
+}
+
 type identity struct {
 	kind Kind
 	name string
@@ -124,7 +149,7 @@ type identity struct {
 
 // New returns a Finder over sys.
 func New(sys System) *Finder {
-	return &Finder{sys: sys, dirs: osDirs{}, now: time.Now, known: map[int]identity{}, cpu: map[int]cpuReading{}}
+	return &Finder{sys: sys, dirs: osDirs{}, now: time.Now, known: map[int]identity{}, cpu: map[int]cpuReading{}, swapped: map[int]*swappedShare{}}
 }
 
 // dirs is the directory reads the Tart location scan makes.
@@ -246,9 +271,9 @@ func (f *Finder) List(ctx context.Context) ([]VM, error) {
 	vms := make([]VM, 0, len(pids))
 	for _, pid := range pids {
 		id, err := f.identify(ctx, pid, tart)
-		var fp Footprint
+		var fp uint64
 		if err == nil {
-			fp, err = f.footprint(ctx, pid)
+			fp, err = ReadFootprint(ctx, f.sys, pid)
 		}
 		if err != nil {
 			if f.exited(pid) {
@@ -256,10 +281,78 @@ func (f *Finder) List(ctx context.Context) ([]VM, error) {
 			}
 			return nil, fmt.Errorf("vmproc: reading VM %d: %w", pid, err)
 		}
-		vms = append(vms, VM{PID: pid, Kind: id.kind, Name: id.name, FootprintBytes: fp.Bytes, SwappedBytes: fp.SwappedBytes})
+		vms = append(vms, VM{PID: pid, Kind: id.kind, Name: id.name, FootprintBytes: fp})
 	}
+	setSwapped := f.readSwapped(ctx, vms)
 	f.readCPU(ctx, vms)
+	setSwapped()
 	return vms, nil
+}
+
+// readSwapped starts a footprint run for each VM's swapped share, unless its
+// last one is still running, and returns a function that waits for them and
+// sets each VM's SwappedBytes. They get swappedWait from now, or half of what
+// ctx has left if that is less. A run that is slower is not stopped: its
+// share is for a later listing. A VM whose run did not answer keeps its last
+// share up to swappedMaxAge; then it is unknown, which the budget gives no
+// credit for (#389).
+func (f *Finder) readSwapped(ctx context.Context, vms []VM) func() {
+	wait := swappedWait
+	if end, ok := ctx.Deadline(); ok {
+		wait = min(wait, time.Until(end)/2)
+	}
+	timeout := time.After(wait)
+	shares := make([]*swappedShare, len(vms))
+	runs := make([]chan struct{}, len(vms))
+	f.mu.Lock()
+	for i, vm := range vms {
+		s := f.swapped[vm.PID]
+		if s == nil {
+			s = &swappedShare{}
+			f.swapped[vm.PID] = s
+		}
+		if s.done == nil {
+			s.done = make(chan struct{})
+			go f.runSwapped(s, vm.PID, f.now())
+		}
+		shares[i], runs[i] = s, s.done
+	}
+	f.mu.Unlock()
+	return func() {
+	waiting:
+		for _, done := range runs {
+			select {
+			case <-done:
+			case <-timeout:
+				break waiting
+			case <-ctx.Done():
+				break waiting
+			}
+		}
+		now := f.now().Round(0) // the monotonic clock stops while the Mac sleeps
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		for i, s := range shares {
+			if age := now.Sub(s.at.Round(0)); s.bytes != nil && age >= 0 && age <= swappedMaxAge {
+				b := min(*s.bytes, vms[i].FootprintBytes)
+				vms[i].SwappedBytes = &b
+			}
+		}
+	}
+}
+
+// runSwapped reads pid's swapped share into s; the run began at began.
+func (f *Finder) runSwapped(s *swappedShare, pid int, began time.Time) {
+	ctx, cancel := context.WithTimeout(context.Background(), swappedMaxAge)
+	defer cancel()
+	b, err := f.swappedBytes(ctx, pid)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err == nil && b != nil {
+		s.at, s.bytes = began, b
+	}
+	close(s.done)
+	s.done = nil
 }
 
 // readCPU sets each VM's CPUPercent from one ps run: CPU time used since its
@@ -347,8 +440,8 @@ func (f *Finder) exited(pid int) bool {
 	return err == nil && !slices.Contains(pids, pid)
 }
 
-// forgetExited drops classifications and CPU readings of PIDs no longer
-// listed, so a reused PID is classified and timed afresh.
+// forgetExited drops classifications, CPU readings and swapped shares of
+// PIDs no longer listed, so a reused PID is read afresh.
 func (f *Finder) forgetExited(live []int) {
 	alive := make(map[int]bool, len(live))
 	for _, pid := range live {
@@ -364,6 +457,11 @@ func (f *Finder) forgetExited(live []int) {
 	for pid := range f.cpu {
 		if !alive[pid] {
 			delete(f.cpu, pid)
+		}
+	}
+	for pid := range f.swapped {
+		if !alive[pid] {
+			delete(f.swapped, pid)
 		}
 	}
 }
@@ -448,40 +546,58 @@ func printable(s string) string {
 	}, s)
 }
 
-// footprint reads a VM's phys_footprint and its compressed share, which only
-// the per-category table of --swapped gives (#311).
-func (f *Finder) footprint(ctx context.Context, pid int) (Footprint, error) {
+// swappedBytes reads the compressed share of a VM's footprint, which only the
+// per-category table of footprint --swapped gives (#311); nil without it.
+func (f *Finder) swappedBytes(ctx context.Context, pid int) (*uint64, error) {
 	out, err := f.sys.Run(ctx, footprintPath, "--swapped", "-f", "bytes", "-p", strconv.Itoa(pid))
 	if err != nil {
-		return Footprint{}, err
+		return nil, err
 	}
 	_, sum, err := ParseFootprint(out)
 	if err != nil {
-		return Footprint{}, fmt.Errorf("footprint %d: %w", pid, err)
+		return nil, fmt.Errorf("footprint %d: %w", pid, err)
+	}
+	return sum.SwappedBytes, nil
+}
+
+// ReadFootprint returns a process's phys_footprint: what it costs the host,
+// as Activity Monitor shows it. No sudo for own processes.
+func ReadFootprint(ctx context.Context, sys System, pid int) (uint64, error) {
+	return ReadFootprints(ctx, sys, pid)
+}
+
+// ReadFootprints returns the summed phys_footprint of pids, from the kernel.
+// A pid that has exited is skipped; it is an error only if none could be
+// read. If the kernel call fails for a process that is still running, one
+// footprint(1) run reads them all instead: the call is not a documented
+// interface and may change (#389).
+func ReadFootprints(ctx context.Context, sys System, pids ...int) (uint64, error) {
+	var sum uint64
+	read := false
+	for _, pid := range pids {
+		n, err := sys.KernelFootprint(pid)
+		switch {
+		case err == nil:
+			sum += n
+			read = true
+		case !errors.Is(err, syscall.ESRCH):
+			return toolFootprints(ctx, sys, pids...)
+		}
+	}
+	if !read {
+		return 0, fmt.Errorf("vmproc: footprint %v: %w", pids, syscall.ESRCH)
 	}
 	return sum, nil
 }
 
-// Runner runs a command; System and Host implement it.
-type Runner interface {
-	Run(ctx context.Context, name string, args ...string) ([]byte, error)
-}
-
-// ReadFootprint returns a process's phys_footprint via footprint(1): what it
-// costs the host, as Activity Monitor shows it. No sudo for own processes.
-func ReadFootprint(ctx context.Context, r Runner, pid int) (uint64, error) {
-	return ReadFootprints(ctx, r, pid)
-}
-
-// ReadFootprints returns the summed phys_footprint of pids in one footprint(1)
-// run. A pid that has exited is skipped (footprint only warns); it is an
-// error only if none could be read.
-func ReadFootprints(ctx context.Context, r Runner, pids ...int) (uint64, error) {
+// toolFootprints is ReadFootprints by one footprint(1) run, which only warns
+// about a pid that has exited.
+func toolFootprints(ctx context.Context, sys System, pids ...int) (uint64, error) {
 	args := make([]string, 0, 2*len(pids)+3)
 	for _, pid := range pids {
 		args = append(args, "-p", strconv.Itoa(pid))
 	}
-	out, err := r.Run(ctx, footprintPath, append(args, "-f", "bytes", "--noCategories")...)
+	out, err := sys.Run(ctx, footprintPath, append(args, "-f", "bytes", "--noCategories")...)
 	if err != nil {
 		return 0, err
 	}

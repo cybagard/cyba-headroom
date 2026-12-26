@@ -199,6 +199,7 @@ type rusageInfo struct {
 // processes.
 func (Host) KernelFootprint(pid int) (uint64, error) {
 	var ri rusageInfo
+	//nolint:staticcheck // SA1019: the libSystem wrapper needs cgo
 	_, _, errno := unix.Syscall6(unix.SYS_PROC_INFO, procInfoCallPIDRusage, uintptr(pid), rusageInfoV0, 0, uintptr(unsafe.Pointer(&ri)), 0)
 	if errno != 0 {
 		return 0, fmt.Errorf("proc_pid_rusage %d: %w", pid, errno)

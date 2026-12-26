@@ -49,9 +49,11 @@ func auditedDaemon(t *testing.T, extra string) (env map[string]string, log func(
 	return env, log, stop
 }
 
+// check asks for 1 MB, so that the real host reading allows it on a Mac of
+// any size (#392).
 func check(t *testing.T, env map[string]string, args ...string) {
 	t.Helper()
-	if code, _, stderr := run(t, env, append([]string{"headroom", "check"}, args...)...); code != 0 {
+	if code, _, stderr := run(t, env, append([]string{"headroom", "check", "--cost", "1MB"}, args...)...); code != 0 {
 		t.Fatalf("check %q: exit %d: %s", args, code, stderr)
 	}
 }

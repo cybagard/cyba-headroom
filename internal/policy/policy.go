@@ -81,7 +81,9 @@ type Request struct {
 	// PendingMacOS counts macOS VMs allowed but not yet running (#29).
 	PendingMacOS int
 	// PID is the calling process for a tart run, which becomes tart: the
-	// lease ends if it exits before its VM appears (#29).
+	// lease ends if it exits before its VM appears (#29). A run or create
+	// becomes the CLI: its lease ends if that exits and started nothing
+	// (#397).
 	PID int
 	// Target and Name identify what the call starts (the image, container,
 	// compose project or VM, and a --name), for its lease to bind (#33).
@@ -111,7 +113,8 @@ type Request struct {
 	// recreates and starts nothing.
 	Idle bool
 	// OnEngine is set when the call goes to the Docker engine the daemon
-	// reads: only then are that engine's containers the call's.
+	// reads: only then are that engine's containers the call's, and is it
+	// asked what an exited call started (#397).
 	OnEngine bool
 	// Guessed is set when a compose call's Target is the shim's guess at
 	// Compose's default name, its config having failed (#84).

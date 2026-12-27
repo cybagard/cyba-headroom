@@ -110,7 +110,7 @@ func TestDeriveGivesALeasedVMItsWorktree(t *testing.T) {
 	book := lease.New(time.Minute, time.Now, discardLog())
 	cfg := config.Defaults("/x")
 	cfg.Budget.MaxMacOSVMs = 1
-	tick := derive(book, cfg.Budget.Params())
+	tick := derive(book, cfg.Budget.Params(), nil)
 	check := gateCheckOn(book, cfg.PolicyConfig(), nil, "")
 	const w = "repo::/Users/dev/w/project-a"
 	snap := func(vms ...protocol.TartVM) *protocol.Snapshot {
@@ -194,7 +194,7 @@ func TestDeriveTellsAVMRunAgainByItsRunPID(t *testing.T) {
 			book := lease.New(time.Minute, time.Now, discardLog())
 			cfg := config.Defaults("/x")
 			cfg.Budget.MaxMacOSVMs = 2
-			tick := derive(book, cfg.Budget.Params())
+			tick := derive(book, cfg.Budget.Params(), nil)
 			check := gateCheckOn(book, cfg.PolicyConfig(), nil, "")
 			const w = "repo::/Users/dev/w/project-a"
 			snap := func(vms ...protocol.TartVM) *protocol.Snapshot {
@@ -269,7 +269,7 @@ func TestGateTreatsAnOldSnapshotAsUnknown(t *testing.T) {
 // A container that appears without a check is in the snapshot as ungated.
 func TestDeriveListsUngated(t *testing.T) {
 	book := lease.New(time.Minute, time.Now, discardLog())
-	tick := derive(book, config.Defaults("/x").Budget.Params())
+	tick := derive(book, config.Defaults("/x").Budget.Params(), nil)
 	s := &protocol.Snapshot{Engines: []protocol.Engine{{Kind: protocol.EngineDockerDesktop, Running: true}}}
 	tick(s)
 	s = &protocol.Snapshot{Engines: []protocol.Engine{{Kind: protocol.EngineDockerDesktop, Running: true, Containers: []protocol.Container{{ID: "c1", Name: "testcontainers-ryuk"}}}}}
@@ -291,6 +291,8 @@ func (f fakeInspector) Inspect(_ context.Context, ref string) (string, map[strin
 	}
 	return c.id, c.labels, false, nil
 }
+
+func (fakeInspector) LeaseStates(context.Context, string) ([]string, error) { return nil, nil }
 
 // A start's lease is keyed by the container Docker resolves, and takes over
 // the run or create whose label it carries (#33).
@@ -334,6 +336,8 @@ type flipInspector struct{ running *bool }
 func (f flipInspector) Inspect(context.Context, string) (string, map[string]string, bool, error) {
 	return "C", nil, *f.running, nil
 }
+
+func (flipInspector) LeaseStates(context.Context, string) ([]string, error) { return nil, nil }
 
 // docker restart db, docker stop db, docker start db within a moment: each
 // check asks Docker afresh, so the start sees db stopped and takes a lease.
@@ -406,6 +410,8 @@ func (m mapInspector) Inspect(_ context.Context, ref string) (string, map[string
 	}
 	return c.id, nil, c.running, nil
 }
+
+func (mapInspector) LeaseStates(context.Context, string) ([]string, error) { return nil, nil }
 
 // The gate looks every target of a start up.
 func TestGateLooksUpEveryTarget(t *testing.T) {
@@ -780,7 +786,7 @@ func TestGateLooksUpTheOthersWhenTheFirstIsUnknown(t *testing.T) {
 // podman start db db: one container, though no lookup tells.
 func TestGateCountsARepeatedTargetOnce(t *testing.T) {
 	var req policy.Request
-	lookUpStarts(&req, &protocol.CheckRequest{Target: "db", Targets: []string{"db", "db"}, Engine: "unix:///other.sock"}, nil, "/s.sock")
+	lookUpStarts(context.Background(), &req, &protocol.CheckRequest{Target: "db", Targets: []string{"db", "db"}, Engine: "unix:///other.sock"}, nil, "/s.sock")
 	if req.Unresolved != 0 {
 		t.Fatalf("Unresolved = %d, want 0", req.Unresolved)
 	}
@@ -920,7 +926,7 @@ func TestFollowEventsALiveDieFromALaggingVMIsDatedNow(t *testing.T) {
 func TestGateKeysAPodLeaseByItsPods(t *testing.T) {
 	book := lease.New(time.Minute, time.Now, discardLog())
 	cfg := config.Defaults("/x")
-	tick := derive(book, cfg.Budget.Params())
+	tick := derive(book, cfg.Budget.Params(), nil)
 	check := gateCheckOn(book, cfg.PolicyConfig(), nil, "")
 	snap := func(cs ...protocol.Container) *protocol.Snapshot {
 		s := &protocol.Snapshot{

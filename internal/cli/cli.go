@@ -604,7 +604,7 @@ const explainBudget = 200 * time.Millisecond
 // Checks decide against the latest snapshot and the open leases.
 func wireGate(d *daemon.Daemon, cfg config.Config, log *slog.Logger, docker Inspector) *lease.Book {
 	book := lease.New(cfg.Policy.LeaseTimeout.Duration, time.Now, log)
-	d.SetDerive(derive(book, cfg.BudgetParams()))
+	d.SetDerive(derive(book, cfg.BudgetParams(), docker))
 	d.SetCheck(gateCheckOn(book, cfg.PolicyConfig(), docker, cfg.Docker.Socket))
 	d.SetRelease(book.Release)
 	d.SetDropTicket(book.DropTicket)
@@ -622,9 +622,9 @@ func wireGate(d *daemon.Daemon, cfg config.Config, log *slog.Logger, docker Insp
 // Docker engine. Each one's ID is the lease's key, and a lease label on it
 // names the run or create this start takes over. Asked afresh every
 // check: whether it runs changes by the second (docker stop && docker
-// start). One not looked up (another engine) or not resolved may still
-// start: it counts as Unresolved, and costs.
-func lookUpStarts(req *policy.Request, r *protocol.CheckRequest, inspector Inspector, socket string) {
+// start). One not looked up (another engine) or not resolved by ctx's end
+// may still start: it counts as Unresolved, and costs.
+func lookUpStarts(ctx context.Context, req *policy.Request, r *protocol.CheckRequest, inspector Inspector, socket string) {
 	targets := r.Targets
 	if len(targets) == 0 {
 		targets = []string{r.Target}
@@ -653,8 +653,6 @@ func lookUpStarts(req *policy.Request, r *protocol.CheckRequest, inspector Inspe
 		policy.Start
 	}
 	got := make([]found, len(targets))
-	ctx, cancel := context.WithTimeout(context.Background(), inspectTimeout)
-	defer cancel()
 	var wg sync.WaitGroup
 	slots := make(chan struct{}, lookUps) // docker start $(docker ps -aq): a few at a time
 	for i, t := range targets {
@@ -684,6 +682,27 @@ func lookUpStarts(req *policy.Request, r *protocol.CheckRequest, inspector Inspe
 	}
 }
 
+// settleDue asks the engine, until ctx ends, for the container of each
+// lease that is due (lease.Book.Due), and settles those it answers for: a
+// call it refused holds no room (#397).
+func settleDue(ctx context.Context, book *lease.Book, inspector Inspector) {
+	if inspector == nil {
+		return
+	}
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, lookUps)
+	for _, id := range book.Due() {
+		wg.Go(func() {
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			if states, err := inspector.LeaseStates(ctx, id); err == nil {
+				book.Settle(id, states)
+			}
+		})
+	}
+	wg.Wait()
+}
+
 // sleepCtx waits d, or until ctx ends.
 func sleepCtx(ctx context.Context, d time.Duration) {
 	t := time.NewTimer(d)
@@ -695,15 +714,18 @@ func sleepCtx(ctx context.Context, d time.Duration) {
 }
 
 // derive fills in what each tick computes from the sources: the budget,
-// attribution, and, once leases are settled, the open leases, the
-// containers and VMs that appeared without a check (#33), and the calls
-// waiting for room (#72).
-func derive(book *lease.Book, params budget.Params) func(*protocol.Snapshot) {
+// attribution, and, once leases are settled (those due first: Observe warns
+// of one past its timeout), the open leases, the containers and VMs that
+// appeared without a check (#33), and the calls waiting for room (#72).
+func derive(book *lease.Book, params budget.Params, docker Inspector) func(*protocol.Snapshot) {
 	return func(s *protocol.Snapshot) {
 		b := budget.Compute(s, params)
 		s.Budget = &b
 		at := attribution.Attribute(s)
 		s.Attribution = &at
+		ctx, cancel := context.WithTimeout(context.Background(), inspectTimeout)
+		defer cancel()
+		settleDue(ctx, book, docker)
 		book.Observe(s)
 		s.Leases = book.List()
 		s.Ungated = book.Ungated()
@@ -711,31 +733,40 @@ func derive(book *lease.Book, params budget.Params) func(*protocol.Snapshot) {
 	}
 }
 
-// Inspector resolves a container name or ID to its full ID and labels:
-// the Docker source.
+// Inspector resolves a container name or ID to its full ID and labels, and
+// a lease to its containers' states: the Docker source.
 type Inspector interface {
 	Inspect(ctx context.Context, ref string) (id string, labels map[string]string, running bool, err error)
+	LeaseStates(ctx context.Context, lease string) (states []string, err error)
 }
 
-// inspectTimeout bounds the Docker lookup a start's check makes: well within
-// the shim's daemon timeout.
+// inspectTimeout bounds the Docker lookups a check makes, a start's and
+// those of leases that are due, all together: well within the shim's
+// daemon timeout.
 const inspectTimeout = 200 * time.Millisecond
 
-// lookUps bounds the lookups a start of many containers makes at once.
+// lookUps bounds the lookups a start of many containers makes at once, and
+// those of leases that are due.
 const lookUps = 8
 
 // gateCheckOn answers a check: it finds the calling worktree (#28), then
 // decides with the lease book. The daemon reads the Docker engine at
-// socket: only a start on that engine is looked up there.
+// socket: only a start on that engine is looked up there, and only leases
+// of calls on it are settled first (settleDue).
 func gateCheckOn(book *lease.Book, pol policy.Config, docker Inspector, socket string) daemon.CheckFunc {
 	return func(r *protocol.CheckRequest, s *protocol.Snapshot) protocol.Decision {
 		id, by := attribution.Identify(s, attribution.Caller{Worktree: r.Worktree, Cwd: r.Cwd, RealCwd: r.RealCwd, Ancestors: r.Ancestors})
 		req := policy.Request{Worktree: id, Kind: r.Kind, Command: r.Command, CostBytes: r.CostBytes, MacOS: r.MacOS, VMUnknown: r.VMUnknown, PID: r.PID,
 			Target: r.Target, Name: r.Name, Labelled: r.Labelled, Op: r.Op, Idle: r.Idle, Guessed: r.Guessed, ComposeDir: r.ComposeDir,
 			Unnamed: r.Unnamed, OnEngine: sameSocket(r.Engine, socket), Wait: r.Wait, Ticket: r.Ticket}
+		ctx, cancel := context.WithTimeout(context.Background(), inspectTimeout)
+		defer cancel()
+		var wg sync.WaitGroup
+		wg.Go(func() { settleDue(ctx, book, docker) })
 		if r.Kind == "container" && (r.Op == "start" || r.Op == "restart") && r.Target != "" {
-			lookUpStarts(&req, r, docker, socket)
+			lookUpStarts(ctx, &req, r, docker, socket)
 		}
+		wg.Wait()
 		if r.Kind == "pod" {
 			// Its pods key its lease: the Podman engine names each
 			// container's (#230).

@@ -267,6 +267,11 @@ func gate(e Env, name, bin string, c shim.Call, getenv func(string) string) gate
 	// A run or create carries its lease as a label: runShim adds it the
 	// same way, so the two agree.
 	_, req.Labelled = shim.Labelled(name, e.Args[1:], protocol.LeaseLabel, "")
+	if c.Kind == "container" && (c.Op == "run" || c.Op == "create") {
+		// This process becomes the CLI: once it exits, the daemon asks the
+		// engine whether the call started anything (#397).
+		req.PID = os.Getpid()
+	}
 	if c.Kind == "pod" && c.Op == "play" {
 		// The pods its kube files define key its lease; none when the
 		// shim cannot be sure of them (#230).

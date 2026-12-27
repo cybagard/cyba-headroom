@@ -122,7 +122,7 @@ No layer sees the others. Orca knows an agent is "working", not that it holds 6 
 **R10 — Leases.** An allow reserves the estimated cost until the resource appears, so simultaneous requests cannot overcommit.
 
 - [ ] Given two agents each request 6 GB with 8 GB headroom at the same moment, then exactly one is allowed and the other waits or is denied
-- [ ] A lease turns into tracked usage when its container or VM appears, or expires after a timeout (default 2 minutes)
+- [ ] A lease turns into tracked usage when its container or VM appears, or expires after a timeout (default 2 minutes); one of a `docker run` or `create` that started nothing ends once its CLI has exited (#397)
 - [ ] Expired leases are logged
 
 ### Nice-to-have (P1)

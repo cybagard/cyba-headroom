@@ -32,9 +32,10 @@ type Spec struct {
 // Plist renders s as a LaunchAgent property list. The agent starts at login
 // and restarts if it crashes, but stays stopped after a clean exit. Nice and
 // LowPriorityIO yield to interactive work: the daemon does a little work every
-// few seconds. ProcessType is Standard, not Background: the darwinbg band
-// coalesces timers by about 100 ms and throttles CPU and I/O under load, so
-// every source missed its 3 s Collect deadline together (#342).
+// few seconds. ProcessType is Interactive, because sources miss their 3 s
+// Collect deadline under load with Background, whose darwinbg band coalesces
+// timers by about 100 ms and throttles CPU and I/O (#342), and with Standard,
+// which runs the daemon and its tools at priority 20, not 31 (#388).
 func Plist(s Spec) []byte {
 	var b bytes.Buffer
 	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?>
@@ -79,7 +80,7 @@ func Plist(s Spec) []byte {
 	<key>ThrottleInterval</key>
 	<integer>10</integer>
 	<key>ProcessType</key>
-	<string>Standard</string>
+	<string>Interactive</string>
 	<key>LowPriorityIO</key>
 	<true/>
 	<key>Nice</key>

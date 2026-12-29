@@ -10,6 +10,7 @@ import (
 	"github.com/cybagard/cyba-headroom/internal/config"
 	"github.com/cybagard/cyba-headroom/internal/lease"
 	"github.com/cybagard/cyba-headroom/internal/samples"
+	"github.com/cybagard/cyba-headroom/internal/view"
 )
 
 // runAudit prints the audit log's calls by outcome and what followed each
@@ -129,7 +130,7 @@ func printAudit(w io.Writer, r audit.Result) {
 	if len(r.Reasons) > 0 {
 		fmt.Fprintf(w, "\n%-30s  %7s  %7s\n", "Reasons", "DENIED", "GAVE UP")
 		for _, rc := range r.Reasons {
-			code := rc.Code
+			code := view.Clean(rc.Code)
 			if code == "" {
 				code = "(none)"
 			}
@@ -148,10 +149,10 @@ func printAudit(w io.Writer, r audit.Result) {
 	row("retried", v.Retried, "")
 	row("failed", v.Failed, "")
 	row("waited or retried", v.WaitedOrRetried(), fmt.Sprintf(" of %d classed", v.Classed()))
-	row("quiet", v.Quiet, "  (nothing seen: not counted as either)")
+	row("quiet", v.Quiet, "  (none of these: not counted as either)")
 	row("too recent to class", v.TooRecent, "")
 	row("manual calls, not followed", v.Manual, "")
 	if v.Unjudged > 0 {
-		fmt.Fprintf(w, "%d of the %d classed had no sample just before or none after, so an ungated start would not show.\n", v.Unjudged, v.Classed())
+		fmt.Fprintf(w, "In %d of the %d classed an ungated start could have been missed: their samples have gaps or are missing.\n", v.Unjudged, v.Classed())
 	}
 }

@@ -78,13 +78,16 @@ func suggestUsage(e Env) int {
 	return 2
 }
 
+// errNoDuration is parseSince's for what is no duration at all.
+var errNoDuration = errors.New("want e.g. 14d or 72h")
+
 // parseSince reads a positive duration: Nd for days, or a Go duration.
 func parseSince(s string) (time.Duration, error) {
 	var d time.Duration
 	if n, ok := strings.CutSuffix(s, "d"); ok {
 		days, err := strconv.Atoi(n)
 		if err != nil {
-			return 0, errors.New("want e.g. 14d or 72h")
+			return 0, errNoDuration
 		}
 		if days > 10000 {
 			return 0, errors.New("at most 10000d")
@@ -93,7 +96,7 @@ func parseSince(s string) (time.Duration, error) {
 	} else {
 		var err error
 		if d, err = time.ParseDuration(s); err != nil {
-			return 0, errors.New("want e.g. 14d or 72h")
+			return 0, errNoDuration
 		}
 	}
 	if d <= 0 {

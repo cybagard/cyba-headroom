@@ -126,16 +126,27 @@ After a deny or a give-up: what its worktree did in the next 10 minutes
   retried                             0
   failed                              1
   waited or retried                   1 of 3 classed
-  quiet                               1  (nothing seen: not counted as either)
+  quiet                               1  (none of these: not counted as either)
   too recent to class                 1
   manual calls, not followed          1
-2 of the 3 classed had no sample just before or none after, so an ungated start would not show.
+In 2 of the 3 classed an ungated start could have been missed: their samples have gaps.
 
 Audit log: 10 records read, 1 broken lines skipped, 1 duplicates dropped, 0 unreadable files
 Samples: 2 read, 1 broken lines skipped, 0 v1 samples skipped, 0 duplicates dropped, 0 unreadable files
 `
 	if out != want {
 		t.Errorf("got:\n%s\nwant:\n%s", out, want)
+	}
+}
+
+// A reason code is printed without its control characters, which could clear
+// the screen or add a line (#402, rule 5).
+func TestAuditCleansReasonCodes(t *testing.T) {
+	dir, _ := suggestEnv(t)
+	put(t, dir, "audit", "2026-10-07.jsonl", lines(t, decided(time.Hour, audit.Deny, "", "\x1b[2J\x1b]0;t\ax\nCalls: 0")))
+	code, out, stderr := auditAt(dir)
+	if code != 0 || !strings.Contains(out, "\n  ?[2J?]0;t?x?Calls: 0  ") || strings.ContainsAny(out, "\x1b\a") {
+		t.Errorf("exit %d, %s\n%q", code, stderr, out)
 	}
 }
 

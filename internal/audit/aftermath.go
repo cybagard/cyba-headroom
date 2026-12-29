@@ -7,12 +7,14 @@ import (
 	"github.com/cybagard/cyba-headroom/internal/samples"
 )
 
-// followed is how long after a deny event its worktree is followed, and
-// before how recent the last sample before it must be, to tell what appeared
-// since. docs/04-metrics.md, "Metrics from the audit log", has the rules.
+// followed is how long after a deny event its worktree is followed, before
+// how recent the last sample before it must be, to tell what appeared since,
+// and maxGap how far apart the samples from there on may be to miss no start.
+// docs/04-metrics.md, "Metrics from the audit log", has the rules.
 const (
 	followed = 10 * time.Minute
 	before   = time.Minute
+	maxGap   = time.Minute
 )
 
 // Aftermath counts deny events by what followed them. A deny event is a
@@ -23,8 +25,8 @@ type Aftermath struct {
 	// TooRecent events have no class: their 10 minutes had not passed by the
 	// period's end.
 	TooRecent int
-	// Unjudged events are classed without the samples, which lack one just
-	// before the event or one after it.
+	// Unjudged events are classed, but an ungated start could have been
+	// missed: they are not fully sampled, and the samples show none.
 	Unjudged int
 	// Manual denies and give-ups are no events: without a worktree there is
 	// nothing to follow.
@@ -46,13 +48,13 @@ type Span struct{ From, To time.Time }
 type event struct {
 	*call
 	// base is the time of the last sample before the event, and had the
-	// worktree's ungated ones in it.
+	// ungated ones in it of the worktree or of none.
 	base time.Time
 	had  []samples.Ungated
-	// sampled is set by a sample after the event; seen are the worktree's
-	// ungated ones in those.
-	sampled bool
-	seen    map[samples.Ungated]bool
+	// after are the times of the samples in the 10 minutes, and seen the
+	// worktree's ungated ones in them.
+	after []time.Time
+	seen  map[samples.Ungated]bool
 }
 
 func (e *event) at() time.Time { return e.last.T }
@@ -102,32 +104,48 @@ func (s *Summary) AddSample(sm samples.Sample) {
 			continue
 		}
 		if after {
-			e.sampled = true
+			e.after = append(e.after, sm.T)
 		} else {
 			e.base, e.had = sm.T, nil
 		}
 		for _, u := range sm.Ungated {
+			mine := u.Worktree == e.last.Worktree
 			switch {
-			case u.Worktree != e.last.Worktree:
-			case after:
+			case after && mine:
 				e.seen[u] = true
-			default:
+			case !after && (mine || u.Worktree == ""):
 				e.had = append(e.had, u)
 			}
 		}
 	}
 }
 
-// judged reports whether the samples can tell what appeared after e.
-func (e *event) judged() bool { return !e.base.IsZero() && e.sampled }
+// fullySampled reports whether the samples have no gap in which an ungated start
+// after e could have been missed.
+func (e *event) fullySampled() bool {
+	if e.base.IsZero() {
+		return false
+	}
+	slices.SortFunc(e.after, time.Time.Compare)
+	last := e.base
+	for _, t := range e.after {
+		if t.Sub(last) > maxGap {
+			return false
+		}
+		last = t
+	}
+	return e.at().Add(followed).Sub(last) <= maxGap
+}
 
-// appeared reports whether an ungated container or VM did.
+// appeared reports whether the samples show an ungated container or VM that
+// did, fully sampled or not. Without one just before e nobody can tell.
 func (e *event) appeared() bool {
-	if !e.judged() {
+	if e.base.IsZero() {
 		return false
 	}
 	for u := range e.seen {
-		if !slices.Contains(e.had, u) {
+		unattributed := samples.Ungated{Name: u.Name, Kind: u.Kind}
+		if !slices.Contains(e.had, u) && !slices.Contains(e.had, unattributed) {
 			return true
 		}
 	}
@@ -149,20 +167,21 @@ func (s *Summary) class(e *event, r *Aftermath) {
 		if !e.follows(c.last.T) {
 			continue
 		}
-		if (o == allowed || o == waited) && c.last.Kind == e.last.Kind {
+		if (o == allowed || o == waited) && c.last.Kind == e.last.Kind && c.first.After(e.at()) {
 			retried = true
 		}
 		if o == denied && same {
 			denies++
 		}
 	}
-	if !e.judged() {
+	appeared := e.appeared()
+	if !appeared && !e.fullySampled() {
 		r.Unjudged++
 	}
 	switch {
 	case next != nil && s.outcome(next) == waited && e.follows(next.last.T):
 		r.Waited++
-	case e.appeared():
+	case appeared:
 		r.Failed++
 	case retried:
 		r.Retried++

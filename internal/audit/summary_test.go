@@ -132,6 +132,16 @@ func sample(at time.Duration, names ...string) samples.Sample {
 	return s
 }
 
+// fullySampled is ss and empty samples, no more than a minute apart, up to a
+// minute after the 10 minutes of a deny at 0: with one of ss just before such
+// a deny, it is fully sampled.
+func fullySampled(ss ...samples.Sample) []samples.Sample {
+	for at := 30 * sec; at < 11*minute; at += minute {
+		ss = append(ss, sample(at))
+	}
+	return ss
+}
+
 // queued is a call that asks at at, waits 2 s and is then answered with last.
 func queued(at time.Duration, id, last string) []audit.Record {
 	return []audit.Record{rec(at, audit.Wait, ticket(id)), rec(at+2*time.Second, last, ticket(id))}
@@ -145,7 +155,7 @@ const (
 // Rules 3 and 4: what counts as a deny event, and its one class.
 func TestEachDenyEventGetsOneClass(t *testing.T) {
 	deny := rec(0, audit.Deny)
-	quietSamples := []samples.Sample{sample(-5 * sec), sample(5 * sec)}
+	quietSamples := fullySampled(sample(-5*sec), sample(5*sec))
 	for _, tt := range []struct {
 		name string
 		rs   []audit.Record
@@ -160,17 +170,17 @@ func TestEachDenyEventGetsOneClass(t *testing.T) {
 		// 4.1
 		{"the next call queued and was allowed", append(queued(10*sec, "t1", audit.Allow), deny), quietSamples, audit.Aftermath{Waited: 1}},
 		{"two denies, then a queued call", append([]audit.Record{deny, rec(5*sec, audit.Deny)}, queued(10*sec, "t1", audit.Allow)...),
-			[]samples.Sample{sample(-5 * sec), sample(3 * sec), sample(20 * sec)}, audit.Aftermath{Waited: 1, Retried: 1}},
+			fullySampled(sample(-5*sec), sample(3*sec), sample(20*sec)), audit.Aftermath{Waited: 1, Retried: 1}},
 		{"a give-up, then a queued call", append(queued(0, "t1", audit.Wait), queued(10*sec, "t2", audit.Allow)...), quietSamples, audit.Aftermath{Waited: 1}},
 		{"a call of another command comes between", append([]audit.Record{deny, rec(5*sec, audit.Allow, command("docker run postgres:17"))}, queued(10*sec, "t1", audit.Allow)...), quietSamples, audit.Aftermath{Waited: 1}},
 		{"waited, though an ungated container appeared", append([]audit.Record{deny}, queued(10*sec, "t1", audit.Allow)...),
-			[]samples.Sample{sample(-5 * sec), sample(5*sec, "db")}, audit.Aftermath{Waited: 1}},
+			fullySampled(sample(-5*sec), sample(5*sec, "db")), audit.Aftermath{Waited: 1}},
 		{"queued, and allowed after the 10 minutes", append([]audit.Record{deny}, queued(10*minute-sec, "t1", audit.Allow)...), quietSamples, audit.Aftermath{Quiet: 1}},
 		{"queued, and its allow was lost", []audit.Record{deny, rec(5*sec, audit.Wait, ticket("t1")), rec(7*sec, audit.Allow, ticket("t1"), lost)}, quietSamples, audit.Aftermath{Quiet: 1}},
 
 		// 4.2
 		{"an ungated container, then an allow", []audit.Record{deny, rec(20*sec, audit.Allow)},
-			[]samples.Sample{sample(-5 * sec), sample(5*sec, "db")}, audit.Aftermath{Failed: 1}},
+			fullySampled(sample(-5*sec), sample(5*sec, "db")), audit.Aftermath{Failed: 1}},
 
 		// 4.3
 		{"a later allow of the same kind", []audit.Record{deny, rec(10*minute, audit.Allow, command("docker run postgres:17"))}, quietSamples, audit.Aftermath{Retried: 1}},
@@ -200,7 +210,7 @@ func aftermath(rs []audit.Record, ss []samples.Sample) audit.Aftermath {
 // Rule 4.4: three further denies of the command with no allow fail the first
 // deny; the later ones have fewer behind them.
 func TestThreeFurtherDeniesFail(t *testing.T) {
-	ss := []samples.Sample{sample(-5 * sec), sample(5 * sec), sample(15 * sec), sample(25 * sec), sample(35 * sec)}
+	ss := fullySampled(sample(-5*sec), sample(5*sec), sample(15*sec), sample(25*sec), sample(35*sec))
 	denies := []audit.Record{rec(0, audit.Deny), rec(10*sec, audit.Deny), rec(20*sec, audit.Deny)}
 	if got, want := aftermath(denies, ss), (audit.Aftermath{Quiet: 3}); got != want {
 		t.Errorf("two further: got %+v, want %+v", got, want)
@@ -217,8 +227,30 @@ func TestThreeFurtherDeniesFail(t *testing.T) {
 	}
 }
 
+// Retried needs a call that first asked after the event: one that was already
+// queued then is no answer to it (#402, rule 1).
+func TestACallQueuedBeforeTheDenyIsNoRetry(t *testing.T) {
+	quietSamples := fullySampled(sample(-5*sec), sample(5*sec))
+	otherCommand := command("docker run postgres:17")
+	for _, tt := range []struct {
+		name string
+		rs   []audit.Record
+		want audit.Aftermath
+	}{
+		{"the same command", []audit.Record{rec(-10*sec, audit.Wait, ticket("t1")), rec(0, audit.Deny), rec(5*sec, audit.Allow, ticket("t1"))}, audit.Aftermath{Quiet: 1}},
+		{"another command", []audit.Record{rec(-10*sec, audit.Wait, ticket("t1"), otherCommand), rec(0, audit.Deny), rec(5*sec, audit.Allow, ticket("t1"), otherCommand)}, audit.Aftermath{Quiet: 1}},
+		{"another command, queued after it", []audit.Record{rec(0, audit.Deny), rec(1, audit.Wait, ticket("t1"), otherCommand), rec(5*sec, audit.Allow, ticket("t1"), otherCommand)}, audit.Aftermath{Retried: 1}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := aftermath(tt.rs, quietSamples); got != tt.want {
+				t.Errorf("got %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+}
+
 // Rule 5: appeared means in a sample of the 10 minutes and not in the last
-// one before the event; without a sample on both sides nobody can tell.
+// one before the event; without a sample just before it nobody can tell.
 func TestWhatAppearedAfterADeny(t *testing.T) {
 	deny := []audit.Record{rec(0, audit.Deny)}
 	ungated := func(at time.Duration, u samples.Ungated) samples.Sample {
@@ -231,21 +263,88 @@ func TestWhatAppearedAfterADeny(t *testing.T) {
 		ss   []samples.Sample
 		want audit.Aftermath
 	}{
-		{"it appeared", []samples.Sample{sample(-5 * sec), sample(5 * sec), sample(10*minute, "db")}, audit.Aftermath{Failed: 1}},
-		{"it was there before", []samples.Sample{sample(-10 * sec), sample(-5*sec, "db"), sample(5*sec, "db")}, audit.Aftermath{Quiet: 1}},
-		{"it was gone before", []samples.Sample{sample(-10*sec, "db"), sample(-5 * sec), sample(5*sec, "db")}, audit.Aftermath{Failed: 1}},
-		{"another was there before", []samples.Sample{sample(-5*sec, "db"), sample(5*sec, "db", "web")}, audit.Aftermath{Failed: 1}},
-		{"the same name, another kind", []samples.Sample{sample(-5*sec, "db"), ungated(5*sec, samples.Ungated{Name: "db", Kind: "tart", Worktree: worktree})}, audit.Aftermath{Failed: 1}},
-		{"in another worktree", []samples.Sample{sample(-5 * sec), ungated(5*sec, samples.Ungated{Name: "db", Kind: "container", Worktree: "w2"})}, audit.Aftermath{Quiet: 1}},
-		{"in no worktree", []samples.Sample{sample(-5 * sec), ungated(5*sec, samples.Ungated{Name: "db", Kind: "container"})}, audit.Aftermath{Quiet: 1}},
-		{"after the 10 minutes", []samples.Sample{sample(-5 * sec), sample(5 * sec), sample(10*minute+1, "db")}, audit.Aftermath{Quiet: 1}},
+		{"it appeared", fullySampled(sample(-5*sec), sample(5*sec), sample(10*minute, "db")), audit.Aftermath{Failed: 1}},
+		{"it was there before", fullySampled(sample(-10*sec), sample(-5*sec, "db"), sample(5*sec, "db")), audit.Aftermath{Quiet: 1}},
+		{"it was gone before", fullySampled(sample(-10*sec, "db"), sample(-5*sec), sample(5*sec, "db")), audit.Aftermath{Failed: 1}},
+		{"another was there before", fullySampled(sample(-5*sec, "db"), sample(5*sec, "db", "web")), audit.Aftermath{Failed: 1}},
+		{"the same name, another kind", fullySampled(sample(-5*sec, "db"), ungated(5*sec, samples.Ungated{Name: "db", Kind: "tart", Worktree: worktree})), audit.Aftermath{Failed: 1}},
+		{"in another worktree", fullySampled(sample(-5*sec), ungated(5*sec, samples.Ungated{Name: "db", Kind: "container", Worktree: "w2"})), audit.Aftermath{Quiet: 1}},
+		{"in no worktree", fullySampled(sample(-5*sec), ungated(5*sec, samples.Ungated{Name: "db", Kind: "container"})), audit.Aftermath{Quiet: 1}},
+		{"after the 10 minutes", fullySampled(sample(-5*sec), sample(5*sec), sample(10*minute+1, "db")), audit.Aftermath{Quiet: 1}},
 		{"no samples", nil, audit.Aftermath{Quiet: 1, Unjudged: 1}},
-		{"none in the minute before", []samples.Sample{sample(-minute - 1), sample(5*sec, "db")}, audit.Aftermath{Quiet: 1, Unjudged: 1}},
-		{"one a minute before", []samples.Sample{sample(-minute), sample(5*sec, "db")}, audit.Aftermath{Failed: 1}},
+		{"none in the minute before", fullySampled(sample(-minute-1), sample(5*sec, "db")), audit.Aftermath{Quiet: 1, Unjudged: 1}},
+		{"one a minute before", fullySampled(sample(-minute), sample(5*sec, "db")), audit.Aftermath{Failed: 1}},
 		{"none after", []samples.Sample{sample(-5 * sec), sample(10*minute+1, "db")}, audit.Aftermath{Quiet: 1, Unjudged: 1}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := aftermath(deny, tt.ss); got != tt.want {
+				t.Errorf("got %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+}
+
+// An event is fully sampled with a sample in the minute before it and no gap
+// of more than a minute from there to the end of its 10 minutes; in one that
+// is not, a start the samples show still counts (#402, rule 2).
+func TestAGapInTheSamplesCanHideAStart(t *testing.T) {
+	// every is a sample each minute, from from to to.
+	every := func(from, to time.Duration) (ss []samples.Sample) {
+		for at := from; at <= to; at += minute {
+			ss = append(ss, sample(at))
+		}
+		return ss
+	}
+	const end = 10 * minute
+	quiet, missed := audit.Aftermath{Quiet: 1}, audit.Aftermath{Quiet: 1, Unjudged: 1}
+	allow := rec(20*sec, audit.Allow)
+	for _, tt := range []struct {
+		name string
+		rs   []audit.Record
+		ss   []samples.Sample
+		want audit.Aftermath
+	}{
+		{"one a minute", nil, every(-minute, end), quiet},
+		{"the last a minute before the end", nil, every(-minute, end-minute), quiet},
+		{"the last more than a minute before the end", nil, every(-1, end-minute-1), missed},
+		{"only one, just after it", nil, []samples.Sample{sample(-5 * sec), sample(sec)}, missed},
+		{"none after it", nil, []samples.Sample{sample(-5 * sec)}, missed},
+		{"a gap from the last before it", nil, append(every(30*sec+1, end), sample(-30*sec)), missed},
+		{"a gap in the middle", nil, append(every(-30*sec, 4*minute), every(4*minute+30*sec+1, end)...), missed},
+		{"the later ones first", nil, append(every(30*sec, end), sample(-30*sec)), quiet},
+		{"a gap, and a retry", []audit.Record{allow}, []samples.Sample{sample(-5 * sec), sample(5 * sec)}, audit.Aftermath{Retried: 1, Unjudged: 1}},
+		{"a gap, and a start seen", []audit.Record{allow}, []samples.Sample{sample(-5 * sec), sample(5*sec, "db")}, audit.Aftermath{Failed: 1}},
+		{"a start seen after a gap", nil, []samples.Sample{sample(-5 * sec), sample(9*minute, "db")}, audit.Aftermath{Failed: 1}},
+		{"a gap and a start seen, but it waited", queued(10*sec, "t1", audit.Allow), []samples.Sample{sample(-5 * sec), sample(5*sec, "db")}, audit.Aftermath{Waited: 1}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := aftermath(append([]audit.Record{rec(0, audit.Deny)}, tt.rs...), tt.ss); got != tt.want {
+				t.Errorf("got %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+}
+
+// One listed without a worktree in the last sample before the event was
+// already there, and only its worktree was found late (#402, rule 3).
+func TestAContainerAttributedLateDidNotAppear(t *testing.T) {
+	unattributed := func(at time.Duration, name, kind string) samples.Sample {
+		return samples.Sample{V: samples.Version, T: start.Add(at), Ungated: []samples.Ungated{{Name: name, Kind: kind}}}
+	}
+	for _, tt := range []struct {
+		name string
+		ss   []samples.Sample
+		want audit.Aftermath
+	}{
+		{"its worktree is found after it", fullySampled(unattributed(-5*sec, "db", "container"), unattributed(5*sec, "db", "container"), sample(10*sec, "db")), audit.Aftermath{Retried: 1}},
+		{"its worktree is lost for a moment", fullySampled(sample(-10*sec, "db"), unattributed(-5*sec, "db", "container"), sample(5*sec, "db")), audit.Aftermath{Retried: 1}},
+		{"another name", fullySampled(unattributed(-5*sec, "web", "container"), sample(5*sec, "db")), audit.Aftermath{Failed: 1}},
+		{"another kind", fullySampled(unattributed(-5*sec, "db", "tart"), sample(5*sec, "db")), audit.Aftermath{Failed: 1}},
+		{"gone in the last sample before it", fullySampled(unattributed(-10*sec, "db", "container"), sample(-5*sec), sample(5*sec, "db")), audit.Aftermath{Failed: 1}},
+		{"first listed after it", fullySampled(sample(-5*sec), unattributed(5*sec, "db", "container"), sample(10*sec, "db")), audit.Aftermath{Failed: 1}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := aftermath([]audit.Record{rec(0, audit.Deny), rec(20*sec, audit.Allow)}, tt.ss); got != tt.want {
 				t.Errorf("got %+v, want %+v", got, tt.want)
 			}
 		})

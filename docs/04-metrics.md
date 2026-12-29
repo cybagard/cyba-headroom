@@ -46,13 +46,15 @@ gzcat -f ~/.config/headroom/audit/*.jsonl* | jq -nRc '
 
 1. *waited*: the next call of the same command queued and was allowed;
 2. *failed*: an ungated container or VM appeared in the worktree (from the samples). This goes before *retried*, because a later allow does not undo a start past the gate;
-3. *retried*: a later delivered allow of the same kind;
+3. *retried*: a later delivered allow of the same kind, of a call that first asked after the event. A call that was already queued does not count;
 4. *failed*: three or more further denies of the same command, and no allow;
 5. *quiet*: none of these.
 
 `headroom audit` gives each event one class, the first that applies. An event is timed at its last record. A manual call's deny is counted but not classed: there is no worktree to follow.
 
-*Appeared* means: in a sample inside the 10 minutes, and not in the last sample before the event, matched by name, kind and worktree. With no sample in the minute before the event, or none in the 10 minutes after it, this cannot be judged: the event is classed without it, and the output says how many such events there are. An event whose 10 minutes have not passed by the end of the period is "too recent", without a class.
+*Appeared* means: in a sample inside the 10 minutes, and not in the last sample before the event (at most a minute before it), matched by name, kind and worktree. One listed there without a worktree, with the same name and kind, was already there too: its worktree was only found later.
+
+An event is *fully sampled* when there is a sample in the minute before it, and no gap of more than a minute from there to the end of its 10 minutes. One that is not is still classed, by what its samples show. If they show no ungated start, one could have been missed, and the output says how many such events there are. An event whose 10 minutes have not passed by the end of the period is "too recent", without a class.
 
 The output also counts *waited or retried* together, out of the classed events. The daemon cannot see reuse (`docker exec` never asks), so *quiet* is reported separately and is never part of that count.
 

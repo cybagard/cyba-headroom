@@ -148,7 +148,7 @@ per_worktree_cap_gb = 12
 host_baseline_gb = 10
 ```
 
-The daemon records each decision of the gate in the audit log, `audit` in the config directory. [SECURITY.md](SECURITY.md) lists what a record holds, and [docs/04-metrics.md](docs/04-metrics.md#reading-the-audit-log) shows how to read the log. These settings control it:
+The daemon records each decision of the gate in the audit log, `audit` in the config directory. [SECURITY.md](SECURITY.md) lists what a record holds, and [docs/04-metrics.md](docs/04-metrics.md#reading-the-audit-log) shows how to read the log; `headroom audit` summarizes it. These settings control it:
 
 | Setting in `[audit]` | Default | Effect |
 | --- | --- | --- |

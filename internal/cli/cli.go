@@ -149,6 +149,8 @@ func Run(e Env) int {
 		return runLogs(e)
 	case "suggest":
 		return runSuggest(e)
+	case "audit":
+		return runAudit(e)
 	case "check":
 		return runCheck(e)
 	case "run":
@@ -590,6 +592,9 @@ func usage(w io.Writer) {
   headroom suggest [--since 14d] [--write]
                       suggest [budget] and [policy] values from the recorded
                       samples; --write merges them into config.toml
+  headroom audit [--since 14d|TIME]
+                      count the audit log's calls by outcome, and what followed
+                      each deny; TIME is e.g. 2026-12-28 or 2026-12-28T13:49
   headroom version    print the version
 `)
 }

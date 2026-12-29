@@ -25,7 +25,9 @@ The daemon writes one JSON line per check it answers to `~/.config/headroom/audi
 - **A lost reply** (`"reply":"lost"`) ran ungated: count it as neither an allow nor a deny. `released` says whether its lease was ended.
 - **Not recorded:** calls that never reach the daemon (daemon unreachable, remote engine, config error, an option the shim does not know). Evidence for these is the `ungated` list in the samples and the daemon's start and stop lines in `daemon.log`.
 
-One line per call, its polls folded together:
+`headroom audit [--since 14d|TIME]` counts the calls by outcome, with the reason codes of the denies and give-ups, and classes what followed each deny (see [Metrics from the audit log](#metrics-from-the-audit-log)). It reads the files itself, so it needs no running daemon. TIME is a point in time, such as `2026-12-28` or `2026-12-28T13:49`, local unless it names a zone. A call that waits and last asked less than a ticket's lifetime before the end of the period is "still waiting", not "gave up".
+
+To see the calls themselves, one line per call, its polls folded together:
 
 ```sh
 gzcat -f ~/.config/headroom/audit/*.jsonl* | jq -nRc '
@@ -42,12 +44,17 @@ gzcat -f ~/.config/headroom/audit/*.jsonl* | jq -nRc '
 
 **Recovery after a deny.** A deny event is a delivered `deny` for a worktree, or a ticket that ended without an allow. It is classed by the 10 minutes after it, in the same worktree:
 
-- *waited*: an allow with that ticket, or the next check of that command has `wait` and is allowed;
-- *retried*: a later allow of the same kind;
-- *failed*: three or more further denies of the same command with no allow, or an ungated container or VM in that worktree (from the samples);
-- *quiet*: none of these.
+1. *waited*: the next call of the same command queued and was allowed;
+2. *failed*: an ungated container or VM appeared in the worktree (from the samples). This goes before *retried*, because a later allow does not undo a start past the gate;
+3. *retried*: a later delivered allow of the same kind;
+4. *failed*: three or more further denies of the same command, and no allow;
+5. *quiet*: none of these.
 
-The daemon cannot see reuse (`docker exec` never asks), so *quiet* is reported separately.
+`headroom audit` gives each event one class, the first that applies. An event is timed at its last record. A manual call's deny is counted but not classed: there is no worktree to follow.
+
+*Appeared* means: in a sample inside the 10 minutes, and not in the last sample before the event, matched by name, kind and worktree. With no sample in the minute before the event, or none in the 10 minutes after it, this cannot be judged: the event is classed without it, and the output says how many such events there are. An event whose 10 minutes have not passed by the end of the period is "too recent", without a class.
+
+The output also counts *waited or retried* together, out of the classed events. The daemon cannot see reuse (`docker exec` never asks), so *quiet* is reported separately and is never part of that count.
 
 **False denies.** Denies with reason `headroom` where pressure was normal at the deny and stayed normal for 10 minutes, with swap growing no more than 0.5 GB (joined to the samples by time).
 

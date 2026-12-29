@@ -78,6 +78,7 @@ type Env struct {
 	release    func(config.Config, string) error                                      // releaseLease
 	ancestors  func() []int                                                           // shim.Ancestors
 	parentSelf func() string                                                          // shim.ParentSelf
+	sshG       func(ctx context.Context, path string, args ...string) ([]byte, error) // shim.RemoteVia's own
 	getwd      func() (string, error)                                                 // os.Getwd
 	executable func() (string, error)                                                 // os.Executable
 	stat       func(string) (fs.FileInfo, error)                                      // os.Stat

@@ -64,6 +64,8 @@ type shimRig struct {
 	// executable stands in for os.Executable when set.
 	executable func() (string, error)
 	askedDir   string // the config dir of the last ask
+	// productSSH runs ssh -G under the product's limit, not the rig's.
+	productSSH bool
 }
 
 func newShimRig(t testing.TB) *shimRig {
@@ -133,6 +135,16 @@ func (r *shimRig) run(argv ...string) (code int, stderr string) {
 	if r.parentSelf != "" {
 		parentSelf = func() string { return r.parentSelf }
 	}
+	// Not the product's limit, which a stalled start of the fake ssh can
+	// outlast (#405).
+	sshG := func(_ context.Context, path string, args ...string) ([]byte, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return shim.SSHConfig(ctx, path, args...)
+	}
+	if r.productSSH {
+		sshG = nil
+	}
 	code = Run(Env{Args: argv, Stdout: io.Discard, Stderr: &errb,
 		Getenv:  func(string) string { return "" },
 		Environ: func() []string { return r.env },
@@ -152,6 +164,7 @@ func (r *shimRig) run(argv ...string) (code int, stderr string) {
 		},
 		ancestors:  func() []int { return []int{4321, 1} },
 		parentSelf: parentSelf,
+		sshG:       sshG,
 		executable: r.executable,
 		getwd:      r.getwd,
 		now:        func() time.Time { return r.now },
@@ -303,6 +316,50 @@ func TestShimGateDoesNotAsk(t *testing.T) {
 		if code, _ := r.run(c.argv...); code != 0 || r.execed == "" {
 			t.Errorf("%s: exit %d, exec %q", name, code, r.execed)
 		}
+	}
+}
+
+// slowSSH replaces the rig's ssh with one that sleeps before it names a
+// remote host. Removed first: the rig's ssh is a hard link to warmSSH's.
+func (r *shimRig) slowSSH(seconds string) {
+	r.t.Helper()
+	path := filepath.Join(r.dir, "ssh")
+	if err := os.Remove(path); err != nil {
+		r.t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("#!/bin/sh\nsleep "+seconds+"\necho 'hostname 203.0.113.9'\n"), 0o755); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+// A gate test's fake ssh may start slower than the product waits for one
+// (#405).
+func TestTheRigWaitsForASlowSSH(t *testing.T) {
+	r := newShimRig(t)
+	r.slowSSH("0.4")
+	r.env = append(r.env, "DOCKER_HOST=ssh://dev@build-box")
+	r.ask = allow
+	code, stderr := r.run("docker", "run", "alpine")
+	if code != 0 || r.execed == "" || len(r.asked) != 0 {
+		t.Fatalf("exit %d, exec %q, asked %d, stderr %q", code, r.execed, len(r.asked), stderr)
+	}
+}
+
+// The product gives ssh its own short limit, and a slower one gates the
+// call, without a wait for its child to end (#256, #405).
+func TestShimGateDoesNotWaitForASlowSSH(t *testing.T) {
+	r := newShimRig(t)
+	r.slowSSH("10")
+	r.productSSH = true
+	r.env = append(r.env, "DOCKER_HOST=ssh://dev@build-box")
+	r.ask = allow
+	start := time.Now()
+	code, stderr := r.run("docker", "run", "alpine")
+	if code != 0 || r.execed == "" || len(r.asked) != 1 {
+		t.Errorf("exit %d, exec %q, asked %d, stderr %q", code, r.execed, len(r.asked), stderr)
+	}
+	if took := time.Since(start); took >= 5*time.Second {
+		t.Errorf("the shim waited %v for ssh -G, want about 200ms", took)
 	}
 }
 

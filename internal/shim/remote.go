@@ -24,6 +24,15 @@ import (
 // dials that one or the URL's own host, as its connections file goes
 // (measured), so it is remote only when both are.
 func Remote(client, endpoint string, getenv func(string) string) bool {
+	return RemoteVia(nil, client, endpoint, getenv)
+}
+
+// RemoteVia is Remote with ssh as the function that runs "ssh -G", called
+// as SSHConfig is; nil means the package's own.
+func RemoteVia(ssh func(ctx context.Context, path string, args ...string) ([]byte, error), client, endpoint string, getenv func(string) string) bool {
+	if ssh == nil {
+		ssh = sshConfig
+	}
 	if !strings.Contains(endpoint, "://") && strings.Contains(endpoint, ":") {
 		endpoint = "tcp://" + endpoint // docker reads a bare host:port as TCP
 	}
@@ -34,7 +43,7 @@ func Remote(client, endpoint string, getenv func(string) string) bool {
 	if !tcp {
 		raw := host
 		var proxied bool
-		if host, proxied, ok = sshDialed(endpoint, getenv); !ok {
+		if host, proxied, ok = sshDialed(ssh, endpoint, getenv); !ok {
 			return false // gated, rather than a local call skipped as remote
 		}
 		if client == "podman" {
@@ -47,10 +56,13 @@ func Remote(client, endpoint string, getenv func(string) string) bool {
 	return !thisMac(host)
 }
 
-// sshConfig runs "ssh args…" with the ssh at path, "" when there is none,
-// and returns what it prints; a test replaces it. A child that inherits
-// stdout is not waited for past WaitDelay (#277).
-var sshConfig = func(ctx context.Context, path string, args ...string) ([]byte, error) {
+// sshConfig is SSHConfig; a test replaces it.
+var sshConfig = SSHConfig
+
+// SSHConfig runs "ssh args…" with the ssh at path, "" when there is none,
+// and returns what it prints. A child that inherits stdout is not waited
+// for past WaitDelay (#277).
+func SSHConfig(ctx context.Context, path string, args ...string) ([]byte, error) {
 	if path == "" {
 		return nil, exec.ErrNotFound
 	}
@@ -68,7 +80,7 @@ var sshConfig = func(ctx context.Context, path string, args ...string) ([]byte, 
 // (sshClient in podman 6.1.3's pkg/bindings/connection.go). ok is false
 // when ssh -G fails, does not answer within resolveTimeout, or names no
 // hostname.
-func sshDialed(endpoint string, getenv func(string) string) (host string, proxied, ok bool) {
+func sshDialed(ssh func(ctx context.Context, path string, args ...string) ([]byte, error), endpoint string, getenv func(string) string) (host string, proxied, ok bool) {
 	u, err := url.Parse(endpoint)
 	if err != nil {
 		return "", false, false
@@ -82,7 +94,7 @@ func sshDialed(endpoint string, getenv func(string) string) (host string, proxie
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), resolveTimeout)
 	defer cancel()
-	out, err := sshConfig(ctx, binpath.Search("ssh", getenv, nil, nil), append(args, "--", u.Hostname())...)
+	out, err := ssh(ctx, binpath.Search("ssh", getenv, nil, nil), append(args, "--", u.Hostname())...)
 	if err != nil {
 		return "", false, false
 	}

@@ -23,7 +23,8 @@ import (
 // a checked container flagged ungated, a lease of a call that started
 // something warning "never appeared", warming containers of checked calls
 // needing more than is reserved, a container started past the shim not
-// flagged, and, after each check too, a lease held for no reason. Waiting
+// flagged, one docker create made not placed under the worktree that made it
+// (#404), and, after each check too, a lease held for no reason. Waiting
 // calls (BUDGET_WAIT=1) queue with tickets (#72): after each check and
 // reading, the book's queue must be the live tickets in arrival order, no
 // allow may take room a ticket ahead of it holds, and no ticket may outlive
@@ -147,6 +148,13 @@ type mcont struct {
 	// verdict.crashed). A reading binds it then only by the crash filter
 	// (binder).
 	vcrashed bool
+	// maker is the worktree whose docker create made it, at madeAt, "" for
+	// any other. placed is set once a start inherits that create's lease,
+	// while the book has a verdict of it: a reading places it under maker
+	// (#404).
+	maker  string
+	madeAt time.Time
+	placed bool
 }
 
 // mdeath is a death and when it ran again (lease.go death).
@@ -181,6 +189,10 @@ const rawStart = 1 << 9
 // before its stop, as Podman's do (its stop made up at the start, #335),
 // and Docker's after a kill of a signal other than 9 or 15.
 const dieFirst = 1 << 10
+
+// createFirst, set in an op's kind, makes op 7's container with docker
+// create, started by a docker start of its own (dockerCreate, #404).
+const createFirst = 1 << 11
 
 type model struct {
 	t        *testing.T
@@ -744,16 +756,29 @@ func (m *model) bindsAfterCrash(x *mcont, id string) bool {
 // dockerStart starts xs in one call: docker start a b, where a lease may
 // cover a (#88) and not b.
 func (m *model) dockerStart(xs ...*mcont) bool {
+	return m.dockerStartFrom(cmp.Or(xs[0].wt, "w1"), xs...)
+}
+
+// startReq is the request of worktree wt's docker start of xs, as Docker
+// resolved them.
+func startReq(wt string, xs ...*mcont) policy.Request {
 	x := xs[0]
-	wt := x.wt
-	if wt == "" {
-		wt = "w1"
-	}
 	r := policy.Request{Worktree: wt, Kind: "container", Command: "docker start " + x.id, Target: x.id,
 		ContainerID: x.id, CostBytes: target, OnEngine: true, TakesOver: protocol.LeaseOf(x.labels), Running: x.running}
 	for _, y := range xs[1:] {
 		r.Command += " " + y.id
 		r.Others = append(r.Others, policy.Start{ID: y.id, TakesOver: protocol.LeaseOf(y.labels), Running: y.running}) // as Docker resolved them
+	}
+	return r
+}
+
+// dockerStartFrom is dockerStart from worktree wt.
+func (m *model) dockerStartFrom(wt string, xs ...*mcont) bool {
+	x, r := xs[0], startReq(wt, xs...)
+	for _, y := range xs {
+		if l := y.labels[protocol.LeaseLabel]; y.maker != "" && y.startedAt.IsZero() && m.isOpen(l) {
+			m.taking = append(m.taking, l) // its create's (lease.go startTakes)
+		}
 	}
 	d := m.check(r)
 	if !d.Allow {
@@ -781,6 +806,12 @@ func (m *model) dockerStart(xs ...*mcont) bool {
 	}
 	for _, x := range xs {
 		bound := m.bound(x)
+		if x.maker != "" && x.startedAt.IsZero() && d.LeaseID != "" && m.readAt.Before(x.madeAt.Add(2*timeout)) {
+			// Its create's lease was open, or lapsed and no reading had
+			// dropped it (lease.go Observe): this start inherits it.
+			x.placed = true
+			m.outcomes[map[bool]string{true: "create: started by its maker", false: "create: started by another"}[wt == x.maker]]++
+		}
 		m.start(x, by)
 		if by != "covered" {
 			x.verdict, x.verdictAt, x.vcrashed = true, m.c.t, false // its lease binds it by ID (lease.go judge)
@@ -806,6 +837,45 @@ func (m *model) dockerRun(wt string, cost uint64) bool {
 	m.step("%s: docker run → %s as %s", wt, d.LeaseID, x.id)
 	m.start(x, d.LeaseID)
 	return true
+}
+
+// dockerCreate is a docker create in wt, of a container only its lease
+// places. A docker start follows at once, from wt or from the other
+// worktree, or is left to op 5, ticks later (#404).
+func (m *model) dockerCreate(wt string) {
+	d := m.check(policy.Request{Worktree: wt, Kind: "container", Op: "create", Command: "docker create img", CostBytes: target, Labelled: true})
+	if !d.Allow {
+		return
+	}
+	x := m.newCont("", "", "", map[string]string{protocol.LeaseLabel: d.LeaseID})
+	x.firstGated, x.maker, x.madeAt = true, wt, m.c.t
+	m.step("%s: docker create → %s as %s", wt, d.LeaseID, x.id)
+	switch m.cur.b % 4 {
+	case 0:
+		m.dockerStartFrom(wt, x)
+	case 1:
+		m.dockerStartFrom(map[string]string{"w1": "w2", "w2": "w1"}[wt], x)
+	}
+}
+
+// placements checks where reading s, settled, places each container docker
+// create made: under its maker once a start inherits the create's lease,
+// and never under another worktree (#404).
+func (m *model) placements(s *protocol.Snapshot) {
+	in := map[string]string{}
+	for _, w := range s.Attribution.Worktrees {
+		for _, c := range w.Containers {
+			in[c.ID] = w.ID
+		}
+	}
+	for _, x := range m.conts {
+		if x.maker == "" || !x.running || x.missing {
+			continue
+		}
+		if got := in[x.id]; got != x.maker && (x.placed || got != "") {
+			m.fail("misplaced: %s, which %s created, is placed under %q", x.id, x.maker, got)
+		}
+	}
 }
 
 // forgeCompose is a repo in w2 whose compose service's labels: name another
@@ -936,13 +1006,15 @@ func (m *model) tick() {
 	m.judge()
 	m.readAt = m.c.t
 	m.step("tick %s (flicker %v)", m.c.t.Format("15:04:05"), m.flick)
-	m.b.Observe(m.snapshot())
+	s := m.snapshot()
+	m.b.Observe(s)
+	m.placements(s)
 	for _, x := range m.conts {
 		if x.running && !x.missing {
 			x.vcrashed = false // after the reading's bindings (lease.go Observe)
 		}
 		if x.verdict && !x.undecided && m.c.t.Sub(x.verdictAt) >= timeout {
-			x.verdict, x.owned, x.vcrashed = false, false, false // absent for the timeout (lease.go Observe), unless undecided
+			x.verdict, x.owned, x.vcrashed, x.placed = false, false, false, false // absent for the timeout (lease.go Observe), unless undecided
 		}
 	}
 	for _, x := range m.conts {
@@ -1428,11 +1500,17 @@ func (m *model) run(ops []op) {
 		o.kind &^= rawStart
 		m.failPull = raw
 		m.dieFirst, o.kind = o.kind&dieFirst != 0, o.kind&^dieFirst
+		create := o.kind&createFirst != 0
+		o.kind &^= createFirst
 		m.cur = o
 		m.c.t = m.c.t.Add(10 * time.Millisecond) // calls and events take time
 		st := m.stackAt(o.a)
 		switch o.kind {
 		case 0, 1, 2, 5, 7:
+			if create && o.kind == 7 {
+				m.dockerCreate([]string{"w1", "w2"}[o.a%2])
+				break
+			}
 			if call := m.call(o.kind, o); call != nil {
 				call()
 			}
@@ -1750,11 +1828,18 @@ func walk(seed int) []op {
 			ops[i].kind |= dieFirst
 		}
 	}
+	// And another the docker runs (op 7) that are a create and a start (#404).
+	create := rand.New(rand.NewPCG(uint64(seed), 5))
+	for i := range ops {
+		if create.IntN(2) == 0 {
+			ops[i].kind |= createFirst
+		}
+	}
 	return ops
 }
 
-// The walks' ops, less which raw starts are a stack's and which stops send
-// their die first, are those of the walks before #222: the hash of seeds 0 to 299's, as main 8520e47's
+// The walks' ops, less which raw starts are a stack's, which stops send
+// their die first and which runs are a create and a start, are those of the walks before #222: the hash of seeds 0 to 299's, as main 8520e47's
 // generator made them. A raw start that is a stack's replaces op 8's raw
 // run, and inserts no op, so a seed walks as before but at those.
 func TestTheModelsWalksAreUnchanged(t *testing.T) {
@@ -1762,7 +1847,7 @@ func TestTheModelsWalksAreUnchanged(t *testing.T) {
 	for seed := range 300 {
 		ops := walk(seed)
 		for i := range ops {
-			ops[i].kind &^= rawStart | dieFirst
+			ops[i].kind &^= rawStart | dieFirst | createFirst
 		}
 		fmt.Fprint(h, ops)
 	}
@@ -1806,7 +1891,8 @@ func TestTheLeaseModel(t *testing.T) {
 		for _, k := range []string{"hit", "miss", "miss other", "takeover", "flicker",
 			"queue: held back", "queue: granted", "queue: granted ahead", "queue: requeued", "queue: ended unpolled",
 			"queue: takeover held", "start: already runs", "reply lost: released", "reply lost: kept", "reply lost: dropped",
-			"raw up: undecided", "raw up: undecided, verdict kept", "raw up: decided, another up open", "up: failed pull"} {
+			"raw up: undecided", "raw up: undecided, verdict kept", "raw up: decided, another up open", "up: failed pull",
+			"create: started by its maker", "create: started by another"} {
 			if outcomes[k] == 0 {
 				t.Errorf("no %s ran: %v", k, outcomes)
 			}
@@ -2966,5 +3052,25 @@ func TestTheLeaseModelOn320(t *testing.T) {
 	}
 	if f := play(t, ops); f != nil {
 		t.Errorf("#320:\n%s", f.msg)
+	}
+}
+
+// TestTheLeaseModelOn404 plays #404's cases: a container docker create made
+// is placed under the worktree that made it, once started: at once or ticks
+// later, from that worktree or from another (model.placements).
+func TestTheLeaseModelOn404(t *testing.T) {
+	for name, ops := range map[string][]op{
+		"at once, from its worktree":         {{7 | createFirst, 0, 0}, {10, 0, 0}},
+		"at once, from another worktree":     {{7 | createFirst, 0, 1}, {10, 0, 0}},
+		"ticks later, from its worktree":     {{7 | createFirst, 0, 2}, {10, 0, 0}, {10, 0, 0}, {5, 1, 0}, {10, 0, 0}},
+		"ticks later, from another worktree": {{7 | createFirst, 1, 2}, {10, 0, 0}, {10, 0, 0}, {5, 1, 0}, {10, 0, 0}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := newModel(t)
+			m.runOK(ops...)
+			if c1 := m.conts[0]; !c1.running || !c1.placed {
+				t.Errorf("%s running %v, its create's lease inherited %v: want both", c1.id, c1.running, c1.placed)
+			}
+		})
 	}
 }

@@ -284,6 +284,10 @@ type entry struct {
 	// pods are a pod start's or kube play's pods, by name or ID as given:
 	// it binds each of their containers while it is open (#230).
 	pods []string
+	// makers are, by container ID, the worktrees of the runs or creates
+	// whose leases a start inherits: whose those containers are (boundBy,
+	// #404).
+	makers map[string]string
 }
 
 // How a resource started (#33).
@@ -303,7 +307,7 @@ type verdict struct {
 	// owner is the worktree the last reading that attributed it named: an
 	// event says nothing of whose a container is (#89).
 	owner string
-	lease string // the worktree of the lease it last bound
+	lease string // the worktree of the lease it last bound, or of its maker (boundBy)
 	// runPIDs are the tart runs a VM was judged with, narrowed to those
 	// each reading since still listed, none while unknown: a known set
 	// that shares none of them is another run (#205, #215).
@@ -764,7 +768,7 @@ func (b *Book) check(r policy.Request, current *protocol.Snapshot, c policy.Conf
 			ID: fmt.Sprintf("lease-%s-%d", b.run, b.nextID), Worktree: r.Worktree, Kind: r.Kind, Command: Summary(r.Command),
 			Created: now, Expires: now.Add(b.timeout),
 		},
-		cost: d.CostBytes, bound: map[string]bool{}, adopted: map[string]bool{}, dead: map[string]deaths{}, macOS: r.MacOS, pid: r.PID, onEngine: r.OnEngine,
+		cost: d.CostBytes, bound: map[string]bool{}, adopted: map[string]bool{}, dead: map[string]deaths{}, makers: map[string]string{}, macOS: r.MacOS, pid: r.PID, onEngine: r.OnEngine,
 		labelled: r.Labelled, name: r.Name, target: r.Target, guessed: r.Kind == "compose" && r.Guessed,
 		create: r.Op == "create",
 	}
@@ -897,6 +901,9 @@ func (b *Book) check(r policy.Request, current *protocol.Snapshot, c policy.Conf
 					e.took = append(e.took, o)
 				} else {
 					e.tookLapsed = append(e.tookLapsed, o)
+				}
+				if o.Worktree != "" {
+					e.makers[t.ID] = o.Worktree
 				}
 				b.log.Debug("lease ended: its container was started by a later call", "lease", o.ID, "by", e.ID)
 				return true
@@ -1913,11 +1920,18 @@ func (b *Book) owner(r resource) string {
 
 // boundBy records that r bound e, if e's key says whose r is: its label,
 // its project, or a tart run's process or VM name (#74). A start by ID
-// names the container, not whose it is (#89).
+// names the container, not whose it is (#89): that is its maker's, if the
+// start inherits the lease of the run or create that made it (#404).
 func (b *Book) boundBy(r resource, e *entry) {
-	if v := b.verdicts[r.key]; v != nil && (e.labelled || e.Kind == "tart" || e.Kind == "machine" || e.Kind == "pod" ||
-		e.Kind == "compose" && !slices.Contains(e.containerIDs, r.id)) {
+	v := b.verdicts[r.key]
+	if v == nil {
+		return
+	}
+	if e.labelled || e.Kind == "tart" || e.Kind == "machine" || e.Kind == "pod" ||
+		e.Kind == "compose" && !slices.Contains(e.containerIDs, r.id) {
 		v.lease = e.Worktree
+	} else if wt := e.makers[r.id]; wt != "" {
+		v.lease = wt
 	}
 }
 

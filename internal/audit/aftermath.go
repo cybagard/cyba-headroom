@@ -47,11 +47,11 @@ type Span struct{ From, To time.Time }
 // around it.
 type event struct {
 	*call
-	// base is the time of the last sample before the event, and had the
+	// base is the time of the last fresh sample before the event, and had the
 	// ungated ones in it of the worktree or of none.
 	base time.Time
 	had  []samples.Ungated
-	// after are the times of the samples in the 10 minutes, and seen the
+	// after are the times of the fresh samples in the 10 minutes, and seen the
 	// worktree's ungated ones in them.
 	after []time.Time
 	seen  map[samples.Ungated]bool
@@ -96,8 +96,16 @@ func (s *Summary) SampleSpans() []Span {
 	return spans
 }
 
-// AddSample adds a sample of one of SampleSpans, in any order.
+// ungatedSources are the sources of a sample's ungated containers and VMs.
+var ungatedSources = []string{"docker", "podman", "tart"}
+
+// AddSample adds a sample of one of SampleSpans, in any order. One in which
+// an ungated source is stale repeats that source's last good reading, so it
+// is ignored.
 func (s *Summary) AddSample(sm samples.Sample) {
+	if slices.ContainsFunc(ungatedSources, func(n string) bool { return sm.Stale[n] }) {
+		return
+	}
 	for _, e := range s.events {
 		after := e.follows(sm.T)
 		if !after && (sm.T.After(e.at()) || sm.T.Before(e.at().Add(-before)) || sm.T.Before(e.base)) {

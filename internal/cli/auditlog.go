@@ -153,6 +153,6 @@ func printAudit(w io.Writer, r audit.Result) {
 	row("too recent to class", v.TooRecent, "")
 	row("manual calls, not followed", v.Manual, "")
 	if v.Unjudged > 0 {
-		fmt.Fprintf(w, "In %d of the %d classed an ungated start could have been missed: their samples have gaps.\n", v.Unjudged, v.Classed())
+		fmt.Fprintf(w, "In %d of the %d classed an ungated start could have been missed: their samples have gaps or are missing.\n", v.Unjudged, v.Classed())
 	}
 }

@@ -325,6 +325,68 @@ func TestAGapInTheSamplesCanHideAStart(t *testing.T) {
 	}
 }
 
+// staleIn is sm with the latest reads of sources failed: it lists what their
+// last good ones did.
+func staleIn(sm samples.Sample, sources ...string) samples.Sample {
+	sm.Stale = map[string]bool{}
+	for _, n := range sources {
+		sm.Stale[n] = true
+	}
+	return sm
+}
+
+// A sample with docker, podman or tart stale is ignored: nobody looked at the
+// containers and VMs then (#402, amended rule 2).
+func TestAStaleSampleIsIgnored(t *testing.T) {
+	// every5s is a sample every 5 s, from from to to, with sources stale.
+	every5s := func(from, to time.Duration, sources ...string) (ss []samples.Sample) {
+		for at := from; at <= to; at += 5 * sec {
+			ss = append(ss, staleIn(sample(at), sources...))
+		}
+		return ss
+	}
+	const end = 695 * sec
+	type tcase struct {
+		name string
+		ss   []samples.Sample
+		want audit.Aftermath
+	}
+	tests := []tcase{
+		{"db started while docker was stale for more than a minute before the deny",
+			slices.Concat(every5s(-2*minute, -95*sec), every5s(-90*sec, 0, "docker"), []samples.Sample{sample(5*sec, "db")}, every5s(10*sec, end)),
+			audit.Aftermath{Retried: 1, Unjudged: 1}},
+		{"the last fresh one is before a stale one",
+			fullySampled(sample(-30*sec, "db"), staleIn(sample(-5*sec), "docker"), sample(5*sec, "db")), audit.Aftermath{Retried: 1}},
+		{"the same, the stale one first",
+			fullySampled(staleIn(sample(-5*sec), "docker"), sample(-30*sec, "db"), sample(5*sec, "db")), audit.Aftermath{Retried: 1}},
+		{"what a stale one after it lists",
+			fullySampled(sample(-5*sec), staleIn(sample(5*sec, "db"), "docker")), audit.Aftermath{Retried: 1}},
+		{"stale for less than a minute after it",
+			slices.Concat(every5s(-30*sec, 0), every5s(5*sec, 55*sec, "docker"), every5s(minute, end)), audit.Aftermath{Retried: 1}},
+		// The known limit of docs/04-metrics.md.
+		{"db started in a short stale stretch before the deny",
+			slices.Concat(every5s(-minute, -30*sec), every5s(-25*sec, 0, "docker"), []samples.Sample{sample(5*sec, "db")}, every5s(10*sec, end)),
+			audit.Aftermath{Failed: 1}},
+	}
+	for _, src := range []string{"docker", "podman", "tart"} {
+		tests = append(tests,
+			tcase{src + " stale from just after the deny", append(every5s(-30*sec, 0), every5s(5*sec, end, src)...), audit.Aftermath{Retried: 1, Unjudged: 1}},
+			tcase{src + " stale up to the deny", append(every5s(-30*sec, 0, src), every5s(5*sec, end)...), audit.Aftermath{Retried: 1, Unjudged: 1}})
+	}
+	for _, src := range []string{"orca", "lmstudio"} {
+		tests = append(tests,
+			tcase{src + " stale alone", every5s(-30*sec, end, src), audit.Aftermath{Retried: 1}},
+			tcase{src + " stale alone, and db appeared", append(every5s(-30*sec, end, src), staleIn(sample(sec, "db"), src)), audit.Aftermath{Failed: 1}})
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := aftermath([]audit.Record{rec(0, audit.Deny), rec(20*sec, audit.Allow)}, tt.ss); got != tt.want {
+				t.Errorf("got %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+}
+
 // One listed without a worktree in the last sample before the event was
 // already there, and only its worktree was found late (#402, rule 3).
 func TestAContainerAttributedLateDidNotAppear(t *testing.T) {

@@ -129,7 +129,7 @@ After a deny or a give-up: what its worktree did in the next 10 minutes
   quiet                               1  (none of these: not counted as either)
   too recent to class                 1
   manual calls, not followed          1
-In 2 of the 3 classed an ungated start could have been missed: their samples have gaps.
+In 2 of the 3 classed an ungated start could have been missed: their samples have gaps or are missing.
 
 Audit log: 10 records read, 1 broken lines skipped, 1 duplicates dropped, 0 unreadable files
 Samples: 2 read, 1 broken lines skipped, 0 v1 samples skipped, 0 duplicates dropped, 0 unreadable files

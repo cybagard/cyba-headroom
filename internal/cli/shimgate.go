@@ -156,10 +156,10 @@ func gate(e Env, name, bin string, c shim.Call, getenv func(string) string) gate
 		// the call names.
 	case dockerCLI(name):
 		engine = dockerEndpointIn(getenvOf(cliEnv), c)
-		remote = engine != "" && shim.Remote("docker", engine, getenv)
+		remote = engine != "" && shim.RemoteVia(e.sshG, "docker", engine, getenv)
 	default:
 		engine = podmanEndpointIn(cliEnv, c)
-		remote = engine != "" && shim.Remote("podman", engine, getenv)
+		remote = engine != "" && shim.RemoteVia(e.sshG, "podman", engine, getenv)
 	}
 	if remote {
 		return gated{proceed: true}

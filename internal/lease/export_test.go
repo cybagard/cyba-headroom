@@ -32,6 +32,21 @@ func Bound(b *Book, id string) []string {
 	return keys
 }
 
+// Bind makes the open lease id bind container too, adopted or not
+// (entry.adopted): no call makes a run's do so today.
+func Bind(b *Book, id, container string, adopted bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, e := range b.open {
+		if k := "container:" + container; e.ID == id {
+			e.bound[k] = true
+			if adopted {
+				e.adopted[k] = true
+			}
+		}
+	}
+}
+
 // Bindings are the open leases that bind container id, oldest first, each
 // marked " (adopted)" if it adopted it (entry.adopted).
 func Bindings(b *Book, id string) []string {

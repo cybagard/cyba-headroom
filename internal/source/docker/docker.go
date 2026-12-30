@@ -590,7 +590,10 @@ func (s *Source) Inspect(ctx context.Context, ref string) (string, map[string]st
 
 // LeaseStates are the states (created, running, exited, ...) of the
 // containers labelled with lease (protocol.LeaseLabel): none when the
-// engine has none (#397).
+// engine has none (#397). The list only names them: it can say running for
+// some 10 ms after a container exited, when inspect does not (#406). One
+// removed since is left out; without an answer for one of them, there is
+// none for the lease.
 func (s *Source) LeaseStates(ctx context.Context, lease string) ([]string, error) {
 	if s.socket == "" {
 		return nil, errors.New("docker: socket unknown")
@@ -599,13 +602,22 @@ func (s *Source) LeaseStates(ctx context.Context, lease string) ([]string, error
 	if err != nil {
 		return nil, err
 	}
-	var list []struct{ State string }
+	var list []struct {
+		ID string `json:"Id"`
+	}
 	if err := get(ctx, s.one, "/containers/json?"+url.Values{"all": {"1"}, "filters": {string(filters)}}.Encode(), &list); err != nil {
 		return nil, err
 	}
 	var states []string
-	for _, c := range list {
-		states = append(states, c.State)
+	for _, l := range list {
+		var c struct{ State struct{ Status string } }
+		switch err := get(ctx, s.one, "/containers/"+l.ID+"/json", &c); {
+		case errors.Is(err, ErrNoSuchContainer):
+		case err != nil:
+			return nil, err
+		default:
+			states = append(states, c.State.Status)
+		}
 	}
 	return states, nil
 }

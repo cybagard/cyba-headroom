@@ -17,7 +17,8 @@
 // reservation back at once. A lease ends when its resources use the full
 // cost, when they are gone, or at its timeout; one that never saw its
 // resource is logged as expired. A docker run's or create's also ends once
-// its CLI exited and the engine shows it started nothing (Book.Due, #397).
+// its CLI exited and the engine shows it started nothing (Book.Due, #397),
+// and a run's once the engine shows its container ended (#406).
 // A lease with no key (entry.hasKey) never binds, the book keeping nothing
 // a new resource could match: a worktree's
 // holds its cost to its timeout. A headroom check sends no key, nor does
@@ -222,12 +223,17 @@ type entry struct {
 	macOS bool
 	// pid is the tart run process, for a tart lease: if it exits before its
 	// VM appears, the run failed. For a run's or create's it is the docker
-	// CLI: once it exits, the engine says whether it started anything (Due).
+	// CLI: once it exits, the engine says whether it started anything, or
+	// what it started has ended (Due).
 	pid int
 	// onEngine is set for a call on the Docker engine the daemon reads
 	// (policy.Request.OnEngine), and kept once that engine showed what the
 	// exited call made (Settle).
 	onEngine, kept bool
+	// started is when the start event of a container it bound last came:
+	// zero for one only a reading bound. Unlike Book.seen's, a reading
+	// does not drop it (unsettled).
+	started time.Time
 	// guessed is set for a compose lease whose project the shim guessed
 	// (policy.Request.Guessed, #84). The guess may name another stack, so
 	// it stays a guess for the life of the lease: it binds only a container
@@ -1457,7 +1463,7 @@ func (b *Book) Observe(s *protocol.Snapshot) {
 			return true
 		case len(e.bound) > 0 && e.used >= e.cost:
 			return true // its resources use the cost
-		case !alive && e.over():
+		case !alive && e.endsWhenGone():
 			return true
 		}
 		return false
@@ -1500,10 +1506,10 @@ func (b *Book) binder(r resource) *entry {
 	return e
 }
 
-// over reports whether e ends once its containers or VM are gone: not a
+// endsWhenGone reports whether e ends once its containers or VM are gone: not a
 // compose project's, whose first container may be a one-shot with the
 // services after it, nor a start's before each of its containers came.
-func (e *entry) over() bool {
+func (e *entry) endsWhenGone() bool {
 	return len(e.bound) > 0 && (e.Kind != "compose" || e.oneoff && e.hasOneoff) && len(e.bound) >= e.starts()
 }
 
@@ -1611,6 +1617,11 @@ func (b *Book) ContainerEventAt(at time.Time, action, id, name string, labels ma
 		if from == nil && b.boundAnywhere(r.key) {
 			// Its lease still holds it: this start is bound too (#147).
 			b.seen[r.key] = seen{at: now, bound: true, started: now}
+			for _, e := range b.open {
+				if e.bound[r.key] {
+					e.started = now
+				}
+			}
 			return
 		}
 		if from != nil && d.last().ran.IsZero() {
@@ -1652,31 +1663,13 @@ func (b *Book) ContainerEventAt(at time.Time, action, id, name string, labels ma
 			from.letGo(r.key)
 		}
 		e.bind(r)
+		e.started = now
 		b.judge(r, gated, now)
 		b.boundBy(r, e)
 		b.seen[r.key] = seen{at: now, bound: true, started: now}
 	case "die":
 		last := b.seen[r.key]
-		b.seen[r.key] = seen{at: now, gone: true, stopped: last.stopped, bound: last.bound && !last.died, died: true}
-		if v := b.verdicts[r.key]; v != nil {
-			v.crashed = !b.seen[r.key].stopped
-			v.event, v.missedOut = now, false
-		}
-		b.missed[r.key] = goneAfter(r.key) // gone at once
-		b.release(r.key)
-		b.open = slices.DeleteFunc(b.open, func(e *entry) bool {
-			if !e.bound[r.key] || !e.over() {
-				return false
-			}
-			for k := range e.bound {
-				if !b.gone(k) {
-					return false // it runs, or is only missing
-				}
-			}
-			b.log.Debug("lease ended: its container exited", "lease", e.ID, "worktree", e.Worktree)
-			return true
-		})
-		b.markDead(r.key, now)
+		b.exited(r.key, seen{at: now, gone: true, stopped: last.stopped, bound: last.bound && !last.died, died: true})
 	case "destroy":
 		// Removed before it started (docker create, cp, rm): the lease its
 		// label names waits for nothing. One that bound it is left to its
@@ -1698,10 +1691,36 @@ func (b *Book) ContainerEventAt(at time.Time, action, id, name string, labels ma
 	}
 }
 
+// exited records that container key has exited, as sn says: it is gone at
+// once, and the lease it was all of ends.
+func (b *Book) exited(key string, sn seen) {
+	b.seen[key] = sn
+	if v := b.verdicts[key]; v != nil {
+		v.crashed = !sn.stopped
+		v.event, v.missedOut = sn.at, false
+	}
+	b.missed[key] = goneAfter(key) // gone at once
+	b.release(key)
+	b.open = slices.DeleteFunc(b.open, func(e *entry) bool {
+		if !e.bound[key] || !e.endsWhenGone() {
+			return false
+		}
+		for k := range e.bound {
+			if !b.gone(k) {
+				return false // it runs, or is only missing
+			}
+		}
+		b.log.Debug("lease ended: its container exited", "lease", e.ID, "worktree", e.Worktree)
+		return true
+	})
+	b.markDead(key, sn.at)
+}
+
 // Due are the IDs of the open leases whose container the engine must be
 // asked for (#397): a labelled Docker run's or create's on the engine the
-// daemon reads, that has bound nothing and whose process has exited. Its
-// call may have been refused, which nothing reports. Settle takes the
+// daemon reads, whose process has exited, and that has bound nothing (its
+// call may have been refused, which nothing reports) or is a run's whose
+// container may have ended, its die yet to come (#406). Settle takes the
 // answer.
 func (b *Book) Due() []string {
 	b.mu.Lock()
@@ -1715,19 +1734,25 @@ func (b *Book) Due() []string {
 	return ids
 }
 
-// unsettled reports whether e is Due once its process has exited.
+// unsettled reports whether e is Due once its process has exited. A run's
+// that bound is only if a start event bound its one container, not adopted;
+// no die has come since, as that ends the lease.
 func (e *entry) unsettled() bool {
-	return e.Kind == "container" && e.labelled && e.onEngine && e.pid > 0 && !e.kept && len(e.bound) == 0
+	return e.Kind == "container" && e.labelled && e.onEngine && e.pid > 0 && !e.kept &&
+		(len(e.bound) == 0 || !e.create && len(e.bound) == 1 && len(e.adopted) == 0 && !e.started.IsZero())
 }
 
 // Settle takes the engine's answer for lease id, once its process has
 // exited: the states of the containers labelled with it, none if there is
-// none (#397). A create's in any state may start later, and a run's that
-// runs is yet to bind: the lease is kept, and not Due again. Else nothing
-// will start, so it lapses: it reserves nothing, and still vouches for a
-// container that comes after all. One that bound, ended or was kept since
-// Due is left alone.
-func (b *Book) Settle(id string, states []string) {
+// none (#397), when asked at asked, on the book's clock. A create's in any
+// state may start later, and a run's that runs may be yet to bind: the
+// lease is kept, and not Due again. Else, if it bound nothing, nothing will
+// start, so it lapses: it reserves nothing, and still vouches for a
+// container that comes after all. If it bound, its container has exited,
+// and it ends as by its die, unless an event of that container at or after
+// asked is newer than the answer: then it stays Due (#406). One that ended
+// or was kept since Due is left alone.
+func (b *Book) Settle(id string, states []string, asked time.Time) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	i := slices.IndexFunc(b.open, func(e *entry) bool { return e.ID == id && e.unsettled() })
@@ -1735,10 +1760,21 @@ func (b *Book) Settle(id string, states []string) {
 		return
 	}
 	e := b.open[i]
+	for k := range e.bound {
+		if !b.seen[k].at.Before(asked) || !e.started.Before(asked) {
+			return
+		}
+	}
 	if slices.ContainsFunc(states, func(state string) bool {
 		return e.create || state == "running" || state == "paused" || state == "restarting"
 	}) {
 		e.kept = true
+		return
+	}
+	for k := range e.bound {
+		// Its one container. Not died: its die is yet to come, and a second
+		// one would mean a start the events lost (seen.died).
+		b.exited(k, seen{at: b.now(), gone: true, stopped: b.seen[k].stopped, bound: true})
 		return
 	}
 	b.log.Debug("lease ended: its call exited and started nothing that runs", "lease", e.ID, "worktree", e.Worktree, "command", e.Command, "states", states)

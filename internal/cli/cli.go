@@ -690,7 +690,7 @@ func lookUpStarts(ctx context.Context, req *policy.Request, r *protocol.CheckReq
 
 // settleDue asks the engine, until ctx ends, for the container of each
 // lease that is due (lease.Book.Due), and settles those it answers for: a
-// call it refused holds no room (#397).
+// call it refused, or a run that ended, holds no room (#397, #406).
 func settleDue(ctx context.Context, book *lease.Book, inspector Inspector) {
 	if inspector == nil {
 		return
@@ -701,8 +701,9 @@ func settleDue(ctx context.Context, book *lease.Book, inspector Inspector) {
 		wg.Go(func() {
 			slots <- struct{}{}
 			defer func() { <-slots }()
+			asked := time.Now()
 			if states, err := inspector.LeaseStates(ctx, id); err == nil {
-				book.Settle(id, states)
+				book.Settle(id, states, asked)
 			}
 		})
 	}

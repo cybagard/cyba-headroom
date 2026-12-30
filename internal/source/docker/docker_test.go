@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -835,8 +836,9 @@ func TestLeaseStatesAsksByLabel(t *testing.T) {
 		return "/containers/json?all=1&filters=" + url.QueryEscape(`{"label":["dev.headroom.lease=`+lease+`"]}`)
 	}
 	sock, _ := engine(t, map[string]string{
-		path("lease-1-1"): `[{"Id":"a","State":"created","Status":"Created"}]`,
-		path("lease-1-2"): `[]`,
+		path("lease-1-1"):    `[{"Id":"a","State":"created","Status":"Created"}]`,
+		"/containers/a/json": `{"Id":"a","State":{"Status":"created"}}`,
+		path("lease-1-2"):    `[]`,
 	})
 	s := docker.New(sock, nil)
 	if got, err := s.LeaseStates(context.Background(), "lease-1-1"); err != nil || !slices.Equal(got, []string{"created"}) {
@@ -854,4 +856,65 @@ func TestLeaseStatesAsksByLabel(t *testing.T) {
 	if _, err := docker.New("", nil).LeaseStates(context.Background(), "lease-1-1"); err == nil {
 		t.Error("no socket: want an error")
 	}
+}
+
+// The list can say running a while after a container exited, so it only
+// names the containers: each one's state is as inspect says. Without an
+// answer for one of them there is none for the lease (#406).
+func TestLeaseStatesAreAsInspected(t *testing.T) {
+	list := "/containers/json?all=1&filters=" + url.QueryEscape(`{"label":["dev.headroom.lease=lease-1-1"]}`)
+	const a, b = `{"Id":"a","State":"running"}`, `{"Id":"b","State":"running"}`
+	for _, tc := range []struct {
+		name   string
+		routes map[string]string
+		want   []string
+		fails  bool
+		asks   int
+	}{
+		{"exited since", map[string]string{list: "[" + a + "]", "/containers/a/json": `{"State":{"Status":"exited"}}`}, []string{"exited"}, false, 2},
+		{"removed since", map[string]string{list: "[" + a + "]"}, nil, false, 2},
+		{"two", map[string]string{list: "[" + a + "," + b + "]", "/containers/a/json": `{"State":{"Status":"exited"}}`,
+			"/containers/b/json": `{"State":{"Status":"running"}}`}, []string{"exited", "running"}, false, 3},
+		{"one of two fails", map[string]string{list: "[" + a + "," + b + "]", "/containers/a/json": `{"State":{"Status":"exited"}}`,
+			"/containers/b/json": "!500"}, nil, true, 3},
+		{"a proxy's 404", map[string]string{list: "[" + a + "]", "/containers/a/json": "!404"}, nil, true, 2},
+		{"none", map[string]string{list: "[]"}, nil, false, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sock, _, served := loggedEngine(t, tc.routes)
+			got, err := docker.New(sock, nil).LeaseStates(context.Background(), "lease-1-1")
+			if !slices.Equal(got, tc.want) || (err != nil) != tc.fails {
+				t.Errorf("states %q, err %v, want %q, an error %v", got, err, tc.want, tc.fails)
+			}
+			if n := len(served()); n != tc.asks {
+				t.Errorf("asked %q, want %d requests", served(), tc.asks)
+			}
+		})
+	}
+	t.Run("no time left", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		sock := filepath.Join(shortDir(t), "docker.sock")
+		ln, err := net.Listen("unix", sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/containers/json":
+				_, _ = io.WriteString(w, "["+a+","+b+"]")
+			case "/containers/a/json":
+				_, _ = io.WriteString(w, `{"State":{"Status":"exited"}}`)
+			default:
+				cancel() // the time runs out in b's inspect
+				<-r.Context().Done()
+			}
+		}))
+		srv.Listener = ln
+		srv.Start()
+		defer srv.Close()
+		if got, err := docker.New(sock, nil).LeaseStates(ctx, "lease-1-1"); err == nil || got != nil {
+			t.Errorf("states %q, err %v, want an error and none", got, err)
+		}
+	})
 }

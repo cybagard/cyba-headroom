@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -174,6 +175,51 @@ func TestALeaseThatBindsDuringTheLookupStays(t *testing.T) {
 	check(dockerCall("w", "run", dead(t)), roomForOne())
 	if d := check(dockerCall("w2", "create", os.Getpid()), roomForOne()); d.Allow || len(book.List()) != 1 {
 		t.Fatalf("the bound lease ended: %+v", d)
+	}
+}
+
+// A run that ended holds no room at the next check, or after the next tick,
+// though Docker's die event has not come; one that runs does. With no
+// answer from the engine it holds it, and is asked about again (#406).
+func TestARunThatEndedHoldsNoRoomBeforeItsDie(t *testing.T) {
+	cfg := config.Defaults("/x")
+	for _, tc := range []struct {
+		name   string
+		states []string
+		err    error
+		allow  bool
+	}{
+		{"--rm", nil, nil, true},
+		{"exited", []string{"exited"}, nil, true},
+		{"run -d", []string{"running"}, nil, false},
+		{"no answer", nil, errors.New("connection refused"), false},
+	} {
+		for _, tick := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, tick %v", tc.name, tick), func(t *testing.T) {
+				book := lease.New(time.Minute, time.Now, discardLog())
+				eng := &labelEngine{states: func(context.Context, string) ([]string, error) { return tc.states, tc.err }}
+				check := gateCheckOn(book, cfg.PolicyConfig(), eng, "/s.sock")
+				id := check(dockerCall("w", "run", dead(t)), roomForOne()).LeaseID
+				book.ContainerEvent("start", "C", "c", map[string]string{protocol.LeaseLabel: id})
+				if tick {
+					s := roomForOne()
+					derive(book, cfg.Budget.Params(), eng)(s)
+					if ended := len(s.Leases) == 0; ended != tc.allow {
+						t.Fatalf("after a tick: leases %+v, want ended %v", s.Leases, tc.allow)
+					}
+				}
+				next := dockerCall("w2", "create", os.Getpid())
+				if d := check(next, roomForOne()); d.Allow != tc.allow {
+					t.Fatalf("the next call: %+v, want allow %v", d, tc.allow)
+				}
+				if tc.err != nil {
+					eng.states = none
+					if d := check(next, roomForOne()); !d.Allow {
+						t.Fatalf("the engine answers again: %+v", d)
+					}
+				}
+			})
+		}
 	}
 }
 

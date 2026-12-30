@@ -1191,8 +1191,9 @@ func (b *Book) Observe(s *protocol.Snapshot) {
 		}
 	}
 	// A start keyed by its container's ID binds it whenever it is there,
-	// new or not: docker stop && docker start within a tick never leaves
-	// the snapshot. The key is exact, so nothing is guessed.
+	// new or not, unless it ended since (endedSince): docker stop &&
+	// docker start within a tick never leaves the snapshot. The key is
+	// exact, so nothing is guessed.
 	bound := map[string]bool{}
 	for _, e := range b.open {
 		for k := range e.bound {
@@ -1207,6 +1208,14 @@ func (b *Book) Observe(s *protocol.Snapshot) {
 	}
 	for _, e := range b.open {
 		for _, id := range e.containerIDs {
+			if b.endedSince("container:"+id, began) {
+				// The reading lists the life before this start, whose start
+				// event or a later reading binds it (#411). Whether or not an
+				// event had bound that life, unlike the check for new
+				// containers below: one running since before headroom, or that
+				// only a reading saw, is stopped and started all the same.
+				continue
+			}
 			// A container whose label names an open lease is that lease's:
 			// the label outranks an ID.
 			if r, ok := byID[id]; ok && !bound[r.key] && keyed(b.open, b.unmark(r), true, true) == e {
@@ -1248,7 +1257,11 @@ func (b *Book) Observe(s *protocol.Snapshot) {
 	var unbound []resource
 	undecided := map[string]window{}
 	for _, r := range fresh {
-		if e := b.binder(r); e != nil {
+		e := b.binder(r)
+		if e != nil && slices.Contains(e.containerIDs, r.id) && b.endedSince(r.key, began) {
+			continue // the life before e's start, as above (#411)
+		}
+		if e != nil {
 			e.bind(r)
 			if _, ok := b.undecided[r.key]; b.prev[r.key] && !ok {
 				// Back after one reading it was missing from: with no
@@ -1566,6 +1579,14 @@ func readingBegan(s *protocol.Snapshot) (began time.Time, fresh bool) {
 		return time.Time{}, false
 	}
 	return st.Began, true
+}
+
+// endedSince reports whether the events say container key has ended, and
+// that it did after a reading that began at began: that reading may list it
+// still. A stale reading's began is zero, so any end known counts.
+func (b *Book) endedSince(key string, began time.Time) bool {
+	sn := b.seen[key]
+	return sn.gone && sn.at.After(began)
 }
 
 // ContainerEvent takes Docker's word that a container started or exited

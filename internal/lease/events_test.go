@@ -159,6 +159,214 @@ func TestAReadingOlderThanTheStartKeepsTheLease(t *testing.T) {
 	}
 }
 
+// restartOf is w2's docker start of containers ids, stopped, by their IDs.
+func restartOf(cost uint64, ids ...string) policy.Request {
+	r := policy.Request{Worktree: "w2", Kind: "container", Op: "start", Command: "docker start " + strings.Join(ids, " "),
+		Target: ids[0], ContainerID: ids[0], CostBytes: cost, OnEngine: true}
+	for _, id := range ids[1:] {
+		r.Others = append(r.Others, policy.Start{ID: id})
+	}
+	return r
+}
+
+// ranBefore are the ways container C came to run before it ended: a run's
+// start event bound it, only a reading did, or it ran before headroom.
+// Each returns C as a reading lists it.
+var ranBefore = map[string]func(*testing.T, *lease.Book, *clock) protocol.Container{
+	"bound by its start event": func(t *testing.T, b *lease.Book, clk *clock) protocol.Container {
+		b.Observe(snap())
+		_, c := boundRun(t, b, clk)
+		return c
+	},
+	"bound by a reading": func(t *testing.T, b *lease.Book, clk *clock) protocol.Container {
+		b.Observe(snap())
+		id := b.Check(call("w1", "run", 5*gib), snap(), cfg).LeaseID
+		c := protocol.Container{ID: "C", Name: "c", Labels: map[string]string{protocol.LeaseLabel: id}}
+		clk.t = clk.t.Add(time.Second)
+		b.Observe(running(clk, c))
+		if got := lease.Bound(b, id); !slices.Equal(got, []string{"container:C"}) {
+			t.Fatalf("setup: bound = %v, want C", got)
+		}
+		return c
+	},
+	"since before headroom": func(_ *testing.T, b *lease.Book, clk *clock) protocol.Container {
+		c := protocol.Container{ID: "C", Name: "c"}
+		b.Observe(running(clk, c))
+		return c
+	},
+}
+
+// A reading begun before a container ended, or a stale one, still lists it:
+// that binds no docker start of it checked since. The start's lease holds
+// its room until the container runs again, by its start event or a later
+// reading (#411).
+func TestAReadingOlderThanTheEndBindsNoStartOfIt(t *testing.T) {
+	for name, ran := range ranBefore {
+		for _, stale := range []bool{false, true} {
+			for _, event := range []bool{true, false} {
+				t.Run(fmt.Sprintf("%s, stale %v, start event %v", name, stale, event), func(t *testing.T) {
+					b, clk, _ := book(t)
+					c := ran(t, b, clk)
+					clk.t = clk.t.Add(time.Second)
+					older := running(clk, c)
+					if stale {
+						older.Sources = map[string]protocol.SourceStatus{"docker": {Began: clk.t, Stale: true}}
+					}
+					clk.t = clk.t.Add(time.Second)
+					b.ContainerEvent("die", c.ID, c.Name, c.Labels)
+					clk.t = clk.t.Add(time.Second)
+					id := b.Check(restartOf(5*gib, "C"), snap(), cfg).LeaseID
+					if id == "" {
+						t.Fatal("setup: the start took no lease")
+					}
+					b.Observe(older)
+					if l, bound := b.List(), lease.Bound(b, id); len(l) != 1 || l[0].ID != id || len(bound) != 0 {
+						t.Fatalf("leases = %+v, bound %v, want the start's, unbound", l, bound)
+					}
+					if d := b.Check(call("w1", "create", 5*gib), snap(), cfg); d.Allow {
+						t.Fatalf("another worktree's create took the start's room: %+v", d)
+					}
+					clk.t = clk.t.Add(time.Second)
+					if event {
+						b.ContainerEvent("start", c.ID, c.Name, c.Labels)
+					} else {
+						b.Observe(running(clk, c))
+					}
+					if got := lease.Bound(b, id); !slices.Equal(got, []string{"container:C"}) {
+						t.Fatalf("bound = %v once it runs again, want C", got)
+					}
+				})
+			}
+		}
+	}
+}
+
+// The same when the older reading is the first to list the container, as it
+// ran with no lease, or as headroom has just started. Without a start of it,
+// that reading judges it as any new container: ungated, or, as the first
+// reading, there before (#411).
+func TestAnOlderReadingFirstToListAContainerBindsNoStartOfIt(t *testing.T) {
+	for _, first := range []bool{false, true} { // the older reading is headroom's first
+		for _, event := range []bool{true, false} { // C's own start event came
+			for _, restart := range []bool{true, false} {
+				t.Run(fmt.Sprintf("first reading %v, start event %v, restart %v", first, event, restart), func(t *testing.T) {
+					b, clk, _ := book(t)
+					if !first {
+						b.Observe(snap())
+					}
+					c := protocol.Container{ID: "C", Name: "c"}
+					clk.t = clk.t.Add(time.Second)
+					if event {
+						b.ContainerEvent("start", c.ID, c.Name, nil)
+					}
+					clk.t = clk.t.Add(time.Second)
+					older := running(clk, c)
+					clk.t = clk.t.Add(time.Second)
+					b.ContainerEvent("die", c.ID, c.Name, nil)
+					clk.t = clk.t.Add(time.Second)
+					if !restart {
+						b.Observe(older)
+						if got := slices.Contains(ungatedKeys(b), "container:C"); got == first {
+							t.Fatalf("ungated = %v, want %v", got, !first)
+						}
+						return
+					}
+					id := b.Check(restartOf(5*gib, "C"), snap(), cfg).LeaseID
+					b.Observe(older)
+					if l, bound := b.List(), lease.Bound(b, id); len(l) != 1 || l[0].ID != id || len(bound) != 0 {
+						t.Fatalf("leases = %+v, bound %v, want the start's, unbound", l, bound)
+					}
+					clk.t = clk.t.Add(time.Second)
+					b.ContainerEvent("start", c.ID, c.Name, nil)
+					clk.t = clk.t.Add(time.Second)
+					b.Observe(running(clk, c))
+					if got := lease.Bound(b, id); !slices.Equal(got, []string{"container:C"}) {
+						t.Fatalf("bound = %v once it runs again, want C", got)
+					}
+					if u := ungatedKeys(b); len(u) != 0 {
+						t.Fatalf("ungated = %v: its start was checked", u)
+					}
+				})
+			}
+		}
+	}
+}
+
+// docker start a b, a ended since the reading began: a's start event binds
+// it, not that reading, and the lease ends only once both have ended (#411).
+func TestAReadingOlderThanTheEndBindsNoStartOfSeveral(t *testing.T) {
+	b, clk, _ := book(t)
+	a, o := protocol.Container{ID: "A", Name: "a"}, protocol.Container{ID: "B", Name: "b"}
+	b.Observe(running(clk, a))
+	clk.t = clk.t.Add(time.Second)
+	older := running(clk, a)
+	clk.t = clk.t.Add(time.Second)
+	b.ContainerEvent("die", a.ID, a.Name, nil)
+	clk.t = clk.t.Add(time.Second)
+	id := b.Check(restartOf(gib, "A", "B"), snap(), cfg).LeaseID
+	b.Observe(older)
+	if got := lease.Bound(b, id); len(got) != 0 {
+		t.Fatalf("bound = %v by the older reading, want none", got)
+	}
+	clk.t = clk.t.Add(time.Second)
+	b.ContainerEvent("start", a.ID, a.Name, nil)
+	if got := lease.Bound(b, id); !slices.Equal(got, []string{"container:A"}) {
+		t.Fatalf("bound = %v after a's start event, want A", got)
+	}
+	b.ContainerEvent("start", o.ID, o.Name, nil)
+	clk.t = clk.t.Add(time.Second)
+	b.ContainerEvent("die", a.ID, a.Name, nil)
+	if len(b.List()) != 1 {
+		t.Fatal("the lease ended while b ran")
+	}
+	b.ContainerEvent("die", o.ID, o.Name, nil)
+	if l := b.List(); len(l) != 0 {
+		t.Fatalf("leases = %+v, want none: both ended", l)
+	}
+}
+
+// Stopped and started within one reading, its start event lost: the next
+// reading, begun after its die, binds the start by its ID (#411).
+func TestAStopAndStartWithinAReadingBindsByID(t *testing.T) {
+	b, clk, _ := book(t)
+	c := protocol.Container{ID: "C", Name: "c"}
+	b.Observe(running(clk, c))
+	clk.t = clk.t.Add(time.Second)
+	b.ContainerEvent("die", c.ID, c.Name, nil)
+	clk.t = clk.t.Add(time.Second)
+	id := b.Check(restartOf(gib, "C"), snap(), cfg).LeaseID
+	clk.t = clk.t.Add(time.Second)
+	b.Observe(running(clk, c))
+	if got := lease.Bound(b, id); !slices.Equal(got, []string{"container:C"}) {
+		t.Fatalf("bound = %v, want C", got)
+	}
+}
+
+// A container that never runs again after a reading older than its end: the
+// start's lease holds to its timeout, and says so (#411).
+func TestAStartNeverSeenAfterAnOlderReadingEndsAtItsTimeout(t *testing.T) {
+	b, clk, log := book(t)
+	c := protocol.Container{ID: "C", Name: "c"}
+	b.Observe(running(clk, c))
+	clk.t = clk.t.Add(time.Second)
+	older := running(clk, c)
+	clk.t = clk.t.Add(time.Second)
+	b.ContainerEvent("die", c.ID, c.Name, nil)
+	b.Check(restartOf(gib, "C"), snap(), cfg)
+	checked := clk.t
+	b.Observe(older)
+	clk.t = checked.Add(2*time.Minute - time.Second)
+	b.Observe(running(clk))
+	if len(b.List()) != 1 || strings.Contains(log.String(), "never appeared") {
+		t.Fatalf("leases = %+v before the timeout, want the start's: %s", b.List(), log)
+	}
+	clk.t = checked.Add(2 * time.Minute)
+	b.Observe(running(clk))
+	if l := b.List(); len(l) != 0 || !strings.Contains(log.String(), "never appeared") {
+		t.Fatalf("leases = %+v at the timeout, want none and the warning: %s", l, log)
+	}
+}
+
 // A die after a reading began is kept: with its sibling's, it ends the lease.
 func TestADieNewerThanTheReadingIsKept(t *testing.T) {
 	b, c, _ := book(t)
